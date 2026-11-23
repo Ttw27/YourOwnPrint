@@ -16,3 +16,14 @@ Prices are per item ex VAT (`"price_basis": "ex_vat"`); the set total and inc-VA
 Optional per quote: `valid_days`, `benefits`, `terms` (override company.json), `notes`, item `note`.
 
 `clients/` and `pdf/` are kept out of git (`.git/info/exclude`) - they hold customer details.
+
+## Artwork proofs
+
+`make_proof.py` builds an editable proof page (`proof-<client>.html`) from a job folder in `quotes/proofs/`
+(git-excluded) with a `proof.json` (client, logo file, garments, colours, photo, starting logo spot) and opens it.
+On the page: drag a logo to move it, slider to resize, optional comment per garment (only printed if filled in),
+then "Save as PDF". Positions and comments are remembered in that browser.
+
+```bash
+python3 quotes/make_proof.py quotes/proofs/2026-11-23-green-logo/proof.json
+```
