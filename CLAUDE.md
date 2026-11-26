@@ -432,6 +432,15 @@ frontend/src/
   `_DESIGNER_MAX` 20M chars; the designer re-saves smaller (2000->1600->1200->900px) if still too big. The customer's own uploaded files also go on the order as
   `art_original-N` (R2 links, "customer's own file" in Admin > Orders). Designer orders show "Print: front (their design)".
 
+- **Order handling** (`routers/order_admin.py` + AdminOrders.jsx, Nov 2026): default tab "To do" (paid, `fulfilment` not
+  dispatched/collected). Tick orders -> Print invoices / job sheets (POST /admin/orders/print-data; browser print window,
+  one A4 page each; invoice numbers from 1001 assigned on first print, `invoice_no`; totals use `amount_paid` = Stripe
+  amount_total, stamped when paid or looked up once), Parcel2Go CSV (GET /admin/orders/shipping.csv; weights from
+  delivery.garment_weight_kg), bulk "Mark as". Per order: progress chips (new/proof_sent/printing/dispatched/collected,
+  optional customer email incl. tracking link), tracking number + carrier, `admin_notes` (shop only), "Email customer"
+  (reply-to shop, logged in `emails_sent`). Invoice details in db.settings `invoice_settings` (Admin > Orders > Invoice
+  details). Designer has a "Print notes" box (design_meta.notes); Stripe's box reads "Logo size, print notes or deadline".
+
 ## 6. Known gotchas / debugging lessons (all learned the hard way)
 
 - **Backend-served image paths need the backend prefix.** Portfolio (and some other) images are

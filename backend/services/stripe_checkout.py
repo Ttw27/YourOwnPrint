@@ -95,7 +95,7 @@ async def create_checkout_session(
 
 
 ORDER_NOTES_FIELD = {"key": "ordernotes", "type": "text", "optional": True,
-                     "label": {"type": "custom", "custom": "Print notes or deadline (optional)"},
+                     "label": {"type": "custom", "custom": "Logo size, print notes or deadline (optional)"},
                      "text": {"maximum_length": 255}}
 
 

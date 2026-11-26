@@ -1,18 +1,35 @@
 import { useEffect, useMemo, useState } from "react";
-import { adminListOrders, adminEmailHealth, adminResendOrderEmail, adminSendTestEmail, mediaUrl } from "../lib/api";
+import {
+  adminListOrders, adminEmailHealth, adminResendOrderEmail, adminSendTestEmail, mediaUrl,
+  adminOrdersPrintData, adminSetOrderStage, adminBulkOrderStage, adminSaveOrderNote, adminEmailOrderCustomer,
+  adminDownloadShippingCsv, adminGetInvoiceSettings, adminSaveInvoiceSettings,
+} from "../lib/api";
 import { toast } from "sonner";
 
 const STATUS_TABS = [
-  { key: "all", label: "All" },
-  { key: "paid", label: "Paid" },
+  { key: "todo", label: "To do" },
+  { key: "paid", label: "All paid" },
+  { key: "all", label: "Everything" },
   { key: "pending", label: "Pending" },
   { key: "expired", label: "Expired" },
 ];
+const STAGES = [
+  { key: "new", label: "New", cls: "bg-zinc-700 text-zinc-100" },
+  { key: "proof_sent", label: "Proof sent", cls: "bg-sky-800 text-sky-100" },
+  { key: "printing", label: "Printing", cls: "bg-violet-800 text-violet-100" },
+  { key: "dispatched", label: "Dispatched", cls: "bg-emerald-700 text-emerald-50" },
+  { key: "collected", label: "Collected", cls: "bg-emerald-700 text-emerald-50" },
+];
+const stageOf = (o) => STAGES.find((x) => x.key === (o.fulfilment || "new")) || STAGES[0];
+const custEmail = (o) => o.paid_email || o.customer_email || o.contact_email || (o.metadata && o.metadata.contact_email) || "";
+const refOf = (o) => "YOP-" + String(o.session_id || "").slice(-8).toUpperCase();
 
 export default function AdminOrders() {
   const [orders, setOrders] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [status, setStatus] = useState("all");
+  const [status, setStatus] = useState("todo");
+  const [picked, setPicked] = useState([]);
+  const [busy, setBusy] = useState("");
 
   const load = async (s) => {
     setLoading(true);
@@ -25,26 +42,70 @@ export default function AdminOrders() {
       setLoading(false);
     }
   };
-  useEffect(() => { load(status); }, [status]);
+  useEffect(() => { load(status); setPicked([]); }, [status]);
 
   const totalPaid = useMemo(
-    () => orders.filter((o) => o.payment_status === "paid").reduce((sum, o) => sum + (Number(o.amount) || 0), 0),
+    () => orders.filter((o) => o.payment_status === "paid").reduce((sum, o) => sum + (Number(o.amount_paid ?? o.amount) || 0), 0),
     [orders]
   );
+  const paidIds = orders.filter((o) => o.payment_status === "paid").map((o) => o.session_id);
+  const toggle = (sid) => setPicked((p) => (p.includes(sid) ? p.filter((x) => x !== sid) : [...p, sid]));
+  const patch = (sid, upd) => setOrders((os) => os.map((o) => (o.session_id === sid ? { ...o, ...upd } : o)));
 
-  const orderLabel = (o) => o.product_name || (o.flow ? `${o.flow} order` : o.kind === "cart" ? "Cart order" : "Order");
-  const customerEmail = (o) => o.customer_email || o.contact_email || (o.metadata && o.metadata.contact_email) || "-";
+  const orderLabel = (o) => o.product_name || (o.flow ? `${o.flow} order` : o.kind === "cart" ? `Basket order (${(o.items || []).length} item${(o.items || []).length === 1 ? "" : "s"})` : "Order");
+
+  const doPrint = async (kind) => {
+    if (!picked.length) return toast.error("Tick the orders first");
+    const w = window.open("", "_blank");   // open now, or the browser blocks it as a pop-up
+    if (!w) return toast.error("Allow pop-ups for this site to print");
+    w.document.write("<p style='font-family:Arial;padding:24px'>Getting the orders ready...</p>");
+    setBusy(kind);
+    try {
+      const data = await adminOrdersPrintData(picked);
+      w.document.open();
+      w.document.write(kind === "invoice" ? invoicesHtml(data) : jobSheetsHtml(data));
+      w.document.close();
+      setTimeout(() => { w.focus(); w.print(); }, 900);
+      if (kind === "invoice") data.orders.forEach((o) => patch(o.session_id, { invoice_no: o.invoice_no, amount_paid: o.amount_paid }));
+    } catch (e) {
+      w.close();
+      toast.error(e?.response?.data?.detail || "Couldn't get the orders");
+    }
+    setBusy("");
+  };
+  const doCsv = async () => {
+    if (!picked.length) return toast.error("Tick the orders first");
+    setBusy("csv");
+    try { await adminDownloadShippingCsv(picked); toast.success("Saved - upload it in Parcel2Go (Smart Send > Import > CSV)"); }
+    catch { toast.error("Couldn't make the file"); }
+    setBusy("");
+  };
+  const doBulkStage = async (stage) => {
+    if (!picked.length) return toast.error("Tick the orders first");
+    const notify = (stage === "dispatched" || stage === "collected") &&
+      window.confirm(stage === "dispatched" ? "Email each customer that their order is on its way?" : "Email each customer that their order is ready to collect?");
+    setBusy("stage");
+    try {
+      const r = await adminBulkOrderStage(picked, stage, notify);
+      toast.success(`${r.done} order${r.done === 1 ? "" : "s"} marked ${STAGES.find((x) => x.key === stage).label.toLowerCase()}`
+        + (r.email_failed.length ? ` - ${r.email_failed.length} email(s) didn't send` : ""));
+      picked.forEach((sid) => patch(sid, { fulfilment: stage }));
+      setPicked([]);
+    } catch { toast.error("Couldn't update"); }
+    setBusy("");
+  };
 
   return (
     <div className="min-h-screen bg-zinc-950 text-zinc-100" data-testid="admin-orders-page">
       <div className="max-w-6xl mx-auto px-4 py-8">
         <h1 className="text-3xl font-extrabold mb-2">Orders</h1>
-        <p className="text-zinc-400 mb-6">Every checkout attempt across the site - single products, cart, leavers hoodies and workforce orders.
-          Only <strong className="text-emerald-300">PAID</strong> ones are real orders; pending / expired = someone opened the payment page and didn&apos;t pay.</p>
+        <p className="text-zinc-400 mb-6"><strong className="text-zinc-200">To do</strong> = paid orders not sent or collected yet.
+          Tick orders to print invoices or job sheets, make a Parcel2Go file, or mark them sent. Pending / expired = someone opened the payment page and didn&apos;t pay.</p>
         <EmailHealth />
+        <InvoiceSettings />
 
-        <div className="flex items-center gap-4 mb-6 flex-wrap">
-          <div className="flex gap-2">
+        <div className="flex items-center gap-4 mb-4 flex-wrap">
+          <div className="flex gap-2 flex-wrap">
             {STATUS_TABS.map((t) => (
               <button
                 key={t.key}
@@ -52,45 +113,272 @@ export default function AdminOrders() {
                 className={`px-4 py-2 rounded-full text-sm font-bold ${status === t.key ? "bg-amber-400 text-zinc-950" : "bg-zinc-900 border border-zinc-800 text-zinc-300"}`}
                 data-testid={`admin-orders-tab-${t.key}`}
               >
-                {t.label}
+                {t.label}{status === t.key && !loading ? ` (${orders.length})` : ""}
               </button>
             ))}
           </div>
-          {status === "paid" && !loading && (
-            <div className="text-sm text-zinc-400">
-              {orders.length} paid order{orders.length === 1 ? "" : "s"} shown · total <span className="text-amber-400 font-bold">£{totalPaid.toFixed(2)}</span>
-            </div>
+          {(status === "paid" || status === "todo") && !loading && orders.length > 0 && (
+            <div className="text-sm text-zinc-400">total <span className="text-amber-400 font-bold">£{totalPaid.toFixed(2)}</span></div>
           )}
         </div>
 
+        {paidIds.length > 0 && (
+          <div className="bg-zinc-950 border border-zinc-800 rounded-xl p-3 mb-4 flex flex-wrap items-center gap-2 text-sm" data-testid="orders-toolbar">
+            <label className="flex items-center gap-2 font-bold mr-2">
+              <input type="checkbox" checked={picked.length > 0 && picked.length === paidIds.length}
+                onChange={(e) => setPicked(e.target.checked ? paidIds : [])} data-testid="orders-pick-all" />
+              {picked.length ? `${picked.length} ticked` : "Tick all paid"}
+            </label>
+            <button onClick={() => doPrint("invoice")} disabled={!!busy} className="bg-amber-400 text-zinc-950 font-bold rounded-lg px-3 py-1.5" data-testid="print-invoices">{busy === "invoice" ? "..." : "Print invoices"}</button>
+            <button onClick={() => doPrint("job")} disabled={!!busy} className="bg-zinc-100 text-zinc-950 font-bold rounded-lg px-3 py-1.5" data-testid="print-jobsheets">{busy === "job" ? "..." : "Print job sheets"}</button>
+            <button onClick={doCsv} disabled={!!busy} className="bg-sky-600 text-white font-bold rounded-lg px-3 py-1.5" data-testid="shipping-csv">{busy === "csv" ? "..." : "Parcel2Go file (CSV)"}</button>
+            <span className="text-zinc-500 ml-1">Mark as:</span>
+            {STAGES.filter((x) => x.key !== "new").map((x) => (
+              <button key={x.key} onClick={() => doBulkStage(x.key)} disabled={!!busy} className={`rounded-lg px-2.5 py-1.5 font-bold text-xs ${x.cls}`}>{x.label}</button>
+            ))}
+          </div>
+        )}
+
         {loading && <div className="text-zinc-500">Loading…</div>}
-        {!loading && orders.length === 0 && <div className="text-zinc-500">No orders here yet.</div>}
+        {!loading && orders.length === 0 && <div className="text-zinc-500">{status === "todo" ? "Nothing to do - every paid order has been sent or collected." : "No orders here yet."}</div>}
 
         <div className="space-y-3">
           {orders.map((o) => (
-            <div key={o.id} className="bg-zinc-900 border border-zinc-800 rounded-xl p-4" data-testid={`admin-order-${o.id}`}>
+            <div key={o.id || o.session_id} className={`bg-zinc-900 border rounded-xl p-4 ${picked.includes(o.session_id) ? "border-amber-400" : "border-zinc-800"}`} data-testid={`admin-order-${o.id}`}>
               <div className="flex items-start justify-between gap-4 flex-wrap">
-                <div>
-                  <div className="font-bold text-sm">{orderLabel(o)}</div>
-                  <div className="text-xs text-zinc-500 mt-1">
-                    {customerEmail(o)} · {o.total_quantity ? `${o.total_quantity} items · ` : ""}
-                    {o.created_at ? new Date(o.created_at).toLocaleString("en-GB") : ""}
+                <div className="flex gap-3 min-w-0">
+                  {o.payment_status === "paid" && (
+                    <input type="checkbox" className="mt-1 w-4 h-4" checked={picked.includes(o.session_id)} onChange={() => toggle(o.session_id)} data-testid={`order-pick-${o.id}`} />
+                  )}
+                  <div className="min-w-0">
+                    <div className="font-bold text-sm">{orderLabel(o)}</div>
+                    <div className="text-xs text-zinc-400 mt-1">
+                      <strong className="text-zinc-200">{(o.delivery && o.delivery.name) || ""}</strong>{o.delivery && o.delivery.name ? " · " : ""}
+                      {custEmail(o) || "-"} · {o.total_quantity ? `${o.total_quantity} items · ` : ""}
+                      {o.created_at ? new Date(o.created_at).toLocaleString("en-GB") : ""}
+                    </div>
+                    <div className="text-xs text-zinc-500 mt-1"><span className="font-mono">{refOf(o)}</span>
+                      {o.invoice_no ? ` · invoice ${o.invoice_no}` : ""}
+                      {o.delivery && o.delivery.method ? ` · ${o.delivery.method}` : ""}</div>
                   </div>
-                  <div className="text-xs text-zinc-600 mt-1 font-mono">{o.session_id}</div>
                 </div>
                 <div className="text-right">
-                  <div className="font-extrabold text-amber-400">£{Number(o.amount || 0).toFixed(2)}</div>
+                  <div className="font-extrabold text-amber-400">£{Number(o.amount_paid ?? o.amount ?? 0).toFixed(2)}</div>
                   <StatusBadge status={o.payment_status} />
+                  {o.payment_status === "paid" && <div className={`mt-1 inline-block ml-1 px-2 py-0.5 rounded text-[10px] uppercase tracking-wider font-bold ${stageOf(o).cls}`}>{stageOf(o).label}</div>}
                   {o.payment_status === "paid" && <OrderEmailStatus o={o} />}
                 </div>
               </div>
+              {o.admin_notes && <div className="mt-2 text-xs bg-amber-950/40 border border-amber-800 rounded-lg px-3 py-2 text-amber-100"><strong>Your notes:</strong> {o.admin_notes}</div>}
               <OrderDetails o={o} />
+              {o.payment_status === "paid" && <OrderTools o={o} onChange={(upd) => patch(o.session_id, upd)} />}
             </div>
           ))}
         </div>
       </div>
     </div>
   );
+}
+
+// Progress, tracking, your own notes and an email to the customer - under each paid order.
+function OrderTools({ o, onChange }) {
+  const [open, setOpen] = useState("");
+  const [tracking, setTracking] = useState(o.tracking_number || "");
+  const [carrier, setCarrier] = useState(o.carrier || "Parcel2Go");
+  const [note, setNote] = useState(o.admin_notes || "");
+  const [subject, setSubject] = useState(`About your order ${refOf(o)}`);
+  const [msg, setMsg] = useState("");
+  const [busy, setBusy] = useState(false);
+  const email = custEmail(o);
+  const stage = async (key) => {
+    const notify = (key === "dispatched" || key === "collected") && email &&
+      window.confirm(key === "dispatched" ? `Email ${email} that it's on its way${tracking ? " with the tracking number" : ""}?` : `Email ${email} that it's ready to collect?`);
+    setBusy(true);
+    try {
+      const r = await adminSetOrderStage(o.session_id, { stage: key, tracking_number: tracking, carrier, notify });
+      onChange({ fulfilment: key, tracking_number: tracking, carrier });
+      toast.success(`Marked ${STAGES.find((x) => x.key === key).label.toLowerCase()}` + (notify ? (r.emailed ? " - customer emailed" : ` - email didn't send: ${r.email_error}`) : ""));
+    } catch { toast.error("Couldn't update"); }
+    setBusy(false);
+  };
+  const saveNote = async () => {
+    setBusy(true);
+    try { await adminSaveOrderNote(o.session_id, note); onChange({ admin_notes: note }); toast.success("Note saved"); }
+    catch { toast.error("Couldn't save the note"); }
+    setBusy(false);
+  };
+  const send = async () => {
+    setBusy(true);
+    try {
+      const r = await adminEmailOrderCustomer(o.session_id, subject, msg);
+      toast.success(`Sent to ${r.to}`);
+      onChange({ emails_sent: [...(o.emails_sent || []), { at: new Date().toISOString(), subject, kind: "message", ok: true }] });
+      setMsg(""); setOpen("");
+    } catch (e) { toast.error(e?.response?.data?.detail || "Didn't send"); }
+    setBusy(false);
+  };
+  const cur = o.fulfilment || "new";
+  return (
+    <div className="mt-3 pt-3 border-t border-zinc-800 text-xs" data-testid={`order-tools-${o.id}`}>
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="text-zinc-500 mr-1">Progress:</span>
+        {STAGES.map((x) => (
+          <button key={x.key} disabled={busy} onClick={() => stage(x.key)}
+            className={`rounded-full px-2.5 py-1 font-bold ${cur === x.key ? x.cls + " ring-2 ring-amber-400" : "bg-zinc-800 text-zinc-400 hover:text-zinc-100"}`}>{x.label}</button>
+        ))}
+        <span className="flex-1" />
+        <button onClick={() => setOpen(open === "track" ? "" : "track")} className="underline text-zinc-300">Tracking{o.tracking_number ? `: ${o.tracking_number}` : ""}</button>
+        <button onClick={() => setOpen(open === "note" ? "" : "note")} className="underline text-zinc-300">Your notes</button>
+        <button onClick={() => setOpen(open === "email" ? "" : "email")} disabled={!email} className="underline text-emerald-300 disabled:opacity-40" data-testid={`order-email-${o.id}`}>Email customer</button>
+      </div>
+      {open === "track" && (
+        <div className="mt-2 flex flex-wrap gap-2 items-center">
+          <select value={carrier} onChange={(e) => setCarrier(e.target.value)} className="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1.5">
+            {["Parcel2Go", "Royal Mail", "Evri", "DPD", "DHL", "UPS", "Yodel", "Other"].map((c) => <option key={c}>{c}</option>)}
+          </select>
+          <input value={tracking} onChange={(e) => setTracking(e.target.value)} placeholder="Tracking number" className="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1.5 w-52" />
+          <button disabled={busy} onClick={() => stage("dispatched")} className="bg-emerald-600 text-white font-bold rounded-lg px-3 py-1.5">Save + mark dispatched</button>
+        </div>
+      )}
+      {open === "note" && (
+        <div className="mt-2">
+          <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={3} placeholder="Only you see this - e.g. proof approved 12 Nov, logo 9cm, waiting on stock..." className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2" />
+          <button disabled={busy} onClick={saveNote} className="mt-1 bg-zinc-100 text-zinc-950 font-bold rounded-lg px-3 py-1.5">Save note</button>
+        </div>
+      )}
+      {open === "email" && (
+        <div className="mt-2 space-y-1.5">
+          <div className="text-zinc-400">To <strong className="text-zinc-200">{email}</strong> - their reply comes back to your inbox.</div>
+          <input value={subject} onChange={(e) => setSubject(e.target.value)} className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-1.5" />
+          <textarea value={msg} onChange={(e) => setMsg(e.target.value)} rows={5} placeholder={"Hi,\n\nThanks for your order. Quick question about your logo..."} className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2" data-testid={`order-email-msg-${o.id}`} />
+          <button disabled={busy || !msg.trim()} onClick={send} className="bg-emerald-600 text-white font-bold rounded-lg px-3 py-1.5" data-testid={`order-email-send-${o.id}`}>{busy ? "Sending..." : "Send email"}</button>
+        </div>
+      )}
+      {(o.emails_sent || []).length > 0 && (
+        <div className="mt-2 text-zinc-500">Emails sent: {o.emails_sent.slice(-4).map((m, i) => (
+          <span key={i} className={m.ok ? "" : "text-red-300"}>{i ? " · " : ""}{new Date(m.at).toLocaleDateString("en-GB")} "{m.subject}"{m.ok ? "" : " (failed)"}</span>
+        ))}</div>
+      )}
+    </div>
+  );
+}
+
+// Business details printed at the top of every invoice.
+function InvoiceSettings() {
+  const [open, setOpen] = useState(false);
+  const [v, setV] = useState(null);
+  useEffect(() => { if (open && !v) adminGetInvoiceSettings().then(setV).catch(() => toast.error("Couldn't load")); }, [open, v]);
+  const fields = [["business_name", "Shop name"], ["legal_name", "Company name"], ["address", "Address (one line each)", true], ["email", "Email"],
+    ["phone", "Phone"], ["website", "Website"], ["vat_number", "VAT number (leave empty if not VAT registered)"], ["company_number", "Company number"], ["footer", "Message at the bottom", true]];
+  const save = async () => {
+    try { setV(await adminSaveInvoiceSettings(v)); toast.success("Saved - new invoices use these details"); } catch { toast.error("Couldn't save"); }
+  };
+  return (
+    <details className="mb-6 bg-zinc-900 border border-zinc-800 rounded-xl p-4 text-sm" onToggle={(e) => setOpen(e.target.open)}>
+      <summary className="cursor-pointer font-bold">Invoice details <span className="text-zinc-500 font-normal">- your name, address and VAT number printed on invoices</span></summary>
+      {v && (
+        <div className="grid sm:grid-cols-2 gap-3 mt-3">
+          {fields.map(([k, label, area]) => (
+            <label key={k} className={area ? "sm:col-span-2" : ""}>
+              <span className="text-xs text-zinc-400">{label}</span>
+              {area
+                ? <textarea rows={k === "address" ? 3 : 2} value={v[k] || ""} onChange={(e) => setV({ ...v, [k]: e.target.value })} className="mt-1 w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2" />
+                : <input value={v[k] || ""} onChange={(e) => setV({ ...v, [k]: e.target.value })} className="mt-1 w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-1.5" />}
+            </label>
+          ))}
+          <div><button onClick={save} className="bg-amber-400 text-zinc-950 font-bold rounded-lg px-4 py-2">Save invoice details</button></div>
+        </div>
+      )}
+    </details>
+  );
+}
+
+// ---- Printing: one invoice / job sheet per A4 page ----
+const esc = (x) => String(x ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const money = (n) => `£${Number(n || 0).toFixed(2)}`;
+const ukDate = (d) => (d ? new Date(d).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" }) : "");
+function linesOf(o) {
+  if (o.items && o.items.length) return o.items.map((it) => ({ name: it.product_name, color: it.color, size_qtys: it.size_qtys, qty: it.total_quantity, total: it.line_total, placements: it.placements, dm: it.design_meta || {} }));
+  return [{ name: o.product_name || "Order", color: o.color, size_qtys: o.size_qtys, qty: o.total_quantity, total: o.amount, placements: o.placements, dm: o.design_meta || {} }];
+}
+const sizesText = (sq) => Object.entries(sq || {}).filter(([, q]) => Number(q) > 0).map(([sz, q]) => `${q} × ${sz}`).join(", ");
+function printText(l) {
+  const parts = [];
+  if (l.dm.flow === "fight_night_tee") parts.push("front (logo / sponsors)");
+  if (l.dm.flow === "designer" && Number(l.dm.items) > 0) parts.push("front (their design)");
+  (l.placements || []).forEach((p) => parts.push(String(p).replace(/-/g, " ")));
+  return parts.join(", ") || "blank";
+}
+function addressHtml(o) {
+  const d = o.delivery || {}, a = d.address || {};
+  return [d.name, a.line1, a.line2, a.city, a.state, a.postal_code, a.country && a.country !== "GB" ? a.country : ""].filter(Boolean).map(esc).join("<br>");
+}
+const PRINT_CSS = `<style>
+  *{box-sizing:border-box} body{font-family:Arial,Helvetica,sans-serif;color:#111;margin:0;font-size:12px}
+  .page{padding:14mm 14mm;page-break-after:always;min-height:270mm} .page:last-child{page-break-after:auto}
+  h1{font-size:26px;margin:0} h2{font-size:15px;margin:16px 0 6px}
+  table{width:100%;border-collapse:collapse;margin-top:10px} th{text-align:left;border-bottom:2px solid #111;padding:6px 4px;font-size:11px;text-transform:uppercase}
+  td{border-bottom:1px solid #ddd;padding:6px 4px;vertical-align:top} .r{text-align:right} .muted{color:#555} .row{display:flex;justify-content:space-between;gap:20px}
+  .tot td{border:none;padding:3px 4px} .big{font-size:15px;font-weight:bold} .box{border:1px solid #bbb;border-radius:6px;padding:8px 10px;margin-top:8px}
+  .warn{background:#fff7d6;border-color:#e0b400} .art{display:inline-block;margin:4px 8px 0 0;text-align:center;font-size:10px}
+  .art img{width:110px;height:110px;object-fit:contain;border:1px solid #ccc;background:#fff} .tick{display:inline-block;width:14px;height:14px;border:1.5px solid #111;margin-right:6px;vertical-align:middle}
+  @page{size:A4;margin:0} @media print{.noprint{display:none}}
+</style>`;
+function invoicesHtml({ orders, settings: s }) {
+  const pages = orders.map((o) => {
+    const lines = linesOf(o);
+    const goods = lines.reduce((t, l) => t + Number(l.total || 0), 0);
+    const del = Number((o.delivery && o.delivery.cost) || 0);
+    const paid = o.amount_paid != null ? Number(o.amount_paid) : goods + del;
+    const discount = Math.round((goods + del - paid) * 100) / 100;
+    return `<div class="page">
+      <div class="row"><div><h1>${esc(s.business_name)}</h1><div class="muted">${esc(s.legal_name)}<br>${esc(s.address).replace(/\n/g, "<br>")}<br>
+        ${[s.email, s.phone, s.website].filter(Boolean).map(esc).join(" · ")}</div></div>
+        <div class="r"><h1>${o.payment_status === "paid" ? "INVOICE" : "ORDER"}</h1>
+        <div>${o.invoice_no ? `Invoice no. <strong>${esc(o.invoice_no)}</strong><br>` : ""}Order <strong>${esc(o.ref)}</strong><br>Date ${ukDate(o.invoice_date || o.paid_at || o.created_at)}
+        ${o.payment_status === "paid" ? "<br><strong>PAID - card (Stripe)</strong>" : ""}</div></div></div>
+      <div class="row" style="margin-top:18px"><div><h2>Bill / deliver to</h2>${addressHtml(o) || "-"}<br>${esc(o.customer_email_resolved || "")}${o.delivery && o.delivery.phone ? "<br>" + esc(o.delivery.phone) : ""}</div>
+        <div class="r"><h2>Delivery</h2>${esc((o.delivery && o.delivery.method) || "-")}</div></div>
+      <table><thead><tr><th>Item</th><th>Colour</th><th>Sizes</th><th>Print</th><th class="r">Qty</th><th class="r">Amount</th></tr></thead><tbody>
+        ${lines.map((l) => `<tr><td>${esc(l.name)}</td><td>${esc(l.color || "")}</td><td>${esc(sizesText(l.size_qtys))}</td><td>${esc(printText(l))}</td><td class="r">${esc(l.qty || "")}</td><td class="r">${money(l.total)}</td></tr>`).join("")}
+      </tbody></table>
+      <table class="tot" style="width:280px;margin-left:auto"><tbody>
+        <tr><td>Goods</td><td class="r">${money(goods)}</td></tr>
+        <tr><td>Delivery</td><td class="r">${del ? money(del) : "Free"}</td></tr>
+        ${discount > 0.009 ? `<tr><td>Discount code</td><td class="r">-${money(discount)}</td></tr>` : ""}
+        <tr class="big"><td>Total ${o.payment_status === "paid" ? "paid" : ""}</td><td class="r">${money(paid)}</td></tr>
+        <tr><td colspan="2" class="muted" style="font-size:10px">Prices include VAT where applicable${s.vat_number ? ` · VAT no. ${esc(s.vat_number)}` : ""}</td></tr>
+      </tbody></table>
+      <div style="margin-top:28px" class="muted">${esc(s.footer)}${s.company_number ? `<br>Company no. ${esc(s.company_number)}` : ""}</div>
+    </div>`;
+  });
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Invoices</title>${PRINT_CSS}</head><body>${pages.join("")}</body></html>`;
+}
+function jobSheetsHtml({ orders }) {
+  const pages = orders.map((o) => {
+    const lines = linesOf(o);
+    return `<div class="page">
+      <div class="row"><div><h1>JOB SHEET</h1><div class="big">${esc(o.ref)}</div><div class="muted">Paid ${ukDate(o.paid_at || o.created_at)} · ${esc(o.customer_email_resolved || "")}</div></div>
+        <div class="r"><div class="big">${esc((o.delivery && o.delivery.name) || "")}</div>${esc((o.delivery && o.delivery.method) || "")}<br>${esc((o.delivery && o.delivery.address && o.delivery.address.postal_code) || "")}</div></div>
+      ${o.order_notes ? `<div class="box warn"><strong>Customer's notes at checkout:</strong> ${esc(o.order_notes)}</div>` : ""}
+      ${o.admin_notes ? `<div class="box"><strong>Your notes:</strong> ${esc(o.admin_notes)}</div>` : ""}
+      ${lines.map((l) => {
+        const arts = Object.entries(l.dm).filter(([k, v]) => k.startsWith("art_") && k !== "art_pending" && v);
+        const extra = dmExtra(l.dm).map(([k, v]) => `<div><strong>${esc(k)}:</strong> ${esc(Array.isArray(v) ? v.map((r) => Object.values(r).join(" / ")).join(" | ") : v)}</div>`).join("");
+        return `<div class="box"><div class="big">${esc(l.name)}</div>
+          <div>Colour: <strong>${esc(l.color || "-")}</strong> · Sizes: <strong>${esc(sizesText(l.size_qtys) || "-")}</strong> · Qty ${esc(l.qty || "")}</div>
+          <div>Print: <strong>${esc(printText(l))}</strong>${l.dm.logo_position ? ` · Logo position: <strong>${esc(l.dm.logo_position)}</strong>` : ""}</div>
+          ${l.dm.print_notes ? `<div><strong>Print notes:</strong> ${esc(l.dm.print_notes)}</div>` : ""}
+          ${l.dm.pack_sizes_text ? `<div><strong>Pack sizes:</strong> ${esc(l.dm.pack_sizes_text)}</div>` : ""}
+          ${l.dm.child_name ? `<div><strong>Name on back:</strong> ${esc(l.dm.child_name)}</div>` : ""}
+          ${extra}
+          ${arts.length ? `<div>${arts.map(([k, v]) => `<span class="art">${/\.(png|jpe?g|webp|gif|svg)(\?|$)/i.test(v) || /designer\/artwork/.test(v) ? `<img src="${esc(mediaUrl(v))}">` : "<div style='width:110px;height:110px;border:1px solid #ccc;display:flex;align-items:center;justify-content:center'>FILE</div>"}<br>${esc(k.startsWith("art_original") ? "customer's file" : k.slice(4).replace(/[-_]/g, " "))}</span>`).join("")}</div>` : ""}
+        </div>`;
+      }).join("")}
+      <div style="margin-top:14px"><span class="tick"></span>Proof approved &nbsp; <span class="tick"></span>Printed &nbsp; <span class="tick"></span>Checked &nbsp; <span class="tick"></span>Packed</div>
+    </div>`;
+  });
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Job sheets</title>${PRINT_CSS}</head><body>${pages.join("")}</body></html>`;
 }
 
 // Are order emails going out? Red box with the reason if not.

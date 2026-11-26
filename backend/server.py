@@ -1842,6 +1842,8 @@ async def _maybe_send_order_emails(doc: dict, status_resp, shop_only: bool = Fal
             asyncio.create_task(_meta_purchase({**doc, "paid_email": (customer_email or "").strip().lower() or None}, status_resp))
 
         amount = float(getattr(status_resp, "amount_total", None) or 0) / 100.0
+        if amount:   # what was really taken (after codes, incl. delivery) - for invoices
+            await db.payment_transactions.update_one({"session_id": doc["session_id"]}, {"$set": {"amount_paid": round(amount, 2)}})
         currency = (getattr(status_resp, "currency", None) or "gbp").upper()
         _kinds = {"cart": "Basket order", "leavers": "Leavers order", "workforce": "Kit Your Workforce order"}
         order_label = doc.get("product_name") or _kinds.get(doc.get("kind")) or doc.get("flow") or "Order"
@@ -5871,7 +5873,10 @@ async def close_group_order(token: str, manage_token: str):
 async def admin_list_orders(status: str = "all", limit: int = 200):
     """Read-only feed of every checkout attempt (paid, pending, expired…) across
     all 4 checkout flows (single product, cart, leavers, workforce)."""
-    query = {} if status == "all" else {"payment_status": status}
+    if status == "todo":   # paid, not sent / collected yet
+        query = {"payment_status": "paid", "fulfilment": {"$nin": ["dispatched", "collected"]}}
+    else:
+        query = {} if status == "all" else {"payment_status": status}
     cursor = db.payment_transactions.find(query).sort("created_at", -1).limit(min(limit, 500))
     orders = []
     async for doc in cursor:
@@ -10250,6 +10255,7 @@ import routers.google_feed  # noqa: F401 - registers /feeds/google.xml (Merchant
 import routers.club_shops  # noqa: F401 - registers /club-shops/*, /admin/club-shops
 import routers.signup_offer  # noqa: F401 - registers /signup-offer, /admin/subscribers
 import routers.launch_offer  # noqa: F401 - registers /site/launch-offer, /admin/launch-offer (LAUNCH10)
+import routers.order_admin  # noqa: F401 - invoices, job sheets, order progress, email customer, Parcel2Go CSV
 import routers.followups  # noqa: F401 - review request + abandoned basket emails, /review-request/*, /basket/restore/*
 
 

@@ -58,6 +58,7 @@ export default function DesignYourOwn() {
   });
   const [sizeQtys, setSizeQtys] = useState({});
   const [view, setView] = useState("front");                 // "front" | "back" | "neck"
+  const [printNotes, setPrintNotes] = useState("");          // sizes / placement the customer wants
   const [previewMode, setPreviewMode] = useState(false);     // true = zoomed-out clean preview, no green box
   const [selectedColour, setSelectedColour] = useState(null); // colour name, or null for the product's default
   const [aiUsage, setAiUsage] = useState(null); // {used, limit, remaining} once we know the customer's logged in
@@ -548,6 +549,7 @@ export default function DesignYourOwn() {
           back_print: backEnabled ? "yes" : "no",
           neck_label: neckEnabled ? "yes" : "no",
           ...originalLinks,
+          ...(printNotes.trim() ? { notes: printNotes.trim() } : {}),
         },
       });
       window.location.href = url;
@@ -940,6 +942,12 @@ export default function DesignYourOwn() {
                   ))}
                 </div>
               )}
+              <label className="block mt-3">
+                <span className="text-xs font-extrabold text-[#1a1a1a]">Print notes (optional)</span>
+                <textarea value={printNotes} onChange={(e) => setPrintNotes(e.target.value)} rows={2} maxLength={500}
+                  placeholder="e.g. logo exactly 10cm wide, design 2cm below the collar, white ink..."
+                  className="mt-1 w-full bg-white border border-[#e5e7eb] rounded-xl px-3 py-2 text-xs" data-testid="designer-print-notes" />
+              </label>
               <DeliveryRegionPicker className="mt-3" />
               <button data-testid="designer-checkout" onClick={checkout} disabled={checkingOut} className="mt-4 w-full inline-flex items-center justify-center gap-2 bg-[#7bc67e] hover:bg-[#5eb062] disabled:opacity-60 text-[#1a1a1a] font-nunito font-extrabold rounded-full px-6 py-4 shadow-md hover:-translate-y-0.5 transition-transform">
                 {checkingOut ? <><Loader2 className="animate-spin" size={16} /> Saving design…</> : <><ShoppingCart size={16} /> Checkout with Stripe</>}

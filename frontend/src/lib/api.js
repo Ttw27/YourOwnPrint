@@ -1066,6 +1066,42 @@ export async function adminListOrders(status = "all", limit = 200) {
   const { data } = await api.get("/admin/orders", { params: { status, limit } });
   return data;
 }
+export async function adminOrdersPrintData(sessionIds) {
+  const { data } = await api.post("/admin/orders/print-data", { session_ids: sessionIds });
+  return data;
+}
+export async function adminSetOrderStage(sessionId, body) {
+  const { data } = await api.post(`/admin/orders/${encodeURIComponent(sessionId)}/stage`, body);
+  return data;
+}
+export async function adminBulkOrderStage(sessionIds, stage, notify) {
+  const { data } = await api.post("/admin/orders/bulk-stage", { session_ids: sessionIds, stage, notify });
+  return data;
+}
+export async function adminSaveOrderNote(sessionId, text) {
+  const { data } = await api.post(`/admin/orders/${encodeURIComponent(sessionId)}/note`, { text });
+  return data;
+}
+export async function adminEmailOrderCustomer(sessionId, subject, message) {
+  const { data } = await api.post(`/admin/orders/${encodeURIComponent(sessionId)}/email`, { subject, message });
+  return data;
+}
+export async function adminDownloadShippingCsv(sessionIds) {
+  const res = await api.get("/admin/orders/shipping.csv", { params: { ids: sessionIds.join(",") }, responseType: "blob" });
+  const url = URL.createObjectURL(res.data);
+  const a = document.createElement("a");
+  a.href = url; a.download = `parcel2go-${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+export async function adminGetInvoiceSettings() {
+  const { data } = await api.get("/admin/invoice-settings");
+  return data;
+}
+export async function adminSaveInvoiceSettings(values) {
+  const { data } = await api.put("/admin/invoice-settings", values);
+  return data;
+}
 export async function adminEmailHealth() {
   const { data } = await api.get("/admin/email-health");
   return data;
