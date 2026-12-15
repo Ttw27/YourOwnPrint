@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
-import { Search, Loader2, ImagePlus, Trash2, Download, Crosshair, X } from "lucide-react";
-import { fetchAllProductsAdmin, fetchProofProduct, fetchProofPhoto } from "../lib/api";
+import { Search, Loader2, ImagePlus, Trash2, Download, Crosshair, X, Send } from "lucide-react";
+import { fetchAllProductsAdmin, fetchProofProduct, fetchProofPhoto, adminGetOrder, adminSendProof, fetchOrderFileDataUrl } from "../lib/api";
 
 /**
  * Proof maker - mock up a customer's logo on any product + colour and download
@@ -23,6 +23,30 @@ const WATERMARK_OPACITY = 0.3;
 const PRINT_POSITIONS = ["Front - centre", "Front - left chest", "Front - right chest", "Back - centre", "Back - neck", "Left sleeve", "Right sleeve"];
 
 let nextId = 1;
+
+// Order print position -> proof position label
+function positionLabel(placement, logoPosition) {
+  const t = `${placement || ""} ${logoPosition || ""}`.toLowerCase();
+  if (/left.?(breast|chest)/.test(t)) return "Front - left chest";
+  if (/right.?(breast|chest)/.test(t)) return "Front - right chest";
+  if (/left.?sleeve/.test(t)) return "Left sleeve";
+  if (/right.?sleeve/.test(t)) return "Right sleeve";
+  if (/neck/.test(t)) return "Back - neck";
+  if (/back/.test(t)) return "Back - centre";
+  return "Front - centre";
+}
+
+// Ready-written emails; {name} and {ref} are filled in.
+function proofMessage({ name, ref, sorry, betterArt }) {
+  const hi = `Hi${name ? " " + name : ""},`;
+  const open = sorry
+    ? `Sorry for the delay with your order (${ref}) - we had a technical problem with our order system, which is now fixed. Thank you for your patience.`
+    : `Thanks for your order (${ref}).`;
+  const art = betterArt
+    ? `\n\nOne thing: the image we received is quite small / low quality, so it may print a little blurry. If you have a bigger or clearer version (ideally a PNG with a see-through background, or a PDF), just reply with it and we'll update your proof. If you're happy with how it looks, click Approve and we'll print it as shown.`
+    : "";
+  return `${hi}\n\n${open} Here's your proof - please take a look and click Approve if you're happy, or tell us what you'd like changed.${art}\n\nThanks,\nTim\nYour Own Print`;
+}
 
 function loadImage(src) {
   return new Promise((resolve, reject) => {
@@ -91,6 +115,12 @@ export default function AdminProofMaker() {
   const [exporting, setExporting] = useState(false);
 
   const [watermarkSrc, setWatermarkSrc] = useState("");  // data URL of the grey mark, for the preview
+  // Opened from an order (Admin > Orders > Make proof): /admin/proof-maker?order=<session id>&line=<n>
+  const [order, setOrder] = useState(null);
+  const [sendOpts, setSendOpts] = useState({ sorry: false, betterArt: false });
+  const [mail, setMail] = useState({ subject: "", message: "" });
+  const [sending, setSending] = useState(false);
+  const [lowRes, setLowRes] = useState("");
   const stageRef = useRef(null);
   const dragRef = useRef(null);   // {id, mode: "move"|"resize", startX, startY, orig}
   const fileRef = useRef(null);
@@ -144,27 +174,85 @@ export default function AdminProofMaker() {
     }
   };
 
+  const addSrc = async (src, name, paIn, small) => {
+    const img = await loadImage(src);
+    const aspect = (img.naturalWidth && img.naturalHeight) ? img.naturalWidth / img.naturalHeight : 1;
+    // Start centred in the print area, at half its width (a small chest logo: a quarter).
+    const pa = paIn || product?.print_area || { x: 22, y: 20, w: 56, h: 55 };
+    const w = pa.w * (small ? 0.3 : 0.5);
+    const h = (w * STAGE_ASPECT) / aspect;   // % of stage height
+    const item = { id: nextId++, src, name, aspect, w, x: pa.x + (pa.w - w) / 2, y: pa.y + Math.max(0, (pa.h - h) / 3) };
+    if (small) { item.x = pa.x + pa.w * 0.55; item.y = pa.y + pa.h * 0.08; }
+    setItems((prev) => [...prev, item]);
+    setSelectedId(item.id);
+    return img;
+  };
   const addFiles = async (files) => {
     for (const file of Array.from(files || [])) {
       if (!file.type.startsWith("image/")) { toast.error(`${file.name} isn't an image`); continue; }
       if (file.size > 15 * 1024 * 1024) { toast.error(`${file.name} is over 15MB`); continue; }
       try {
-        const src = await readFile(file);
-        const img = await loadImage(src);
-        const aspect = (img.naturalWidth && img.naturalHeight) ? img.naturalWidth / img.naturalHeight : 1;
-        // Start centred in the print area, at half its width.
-        const pa = product?.print_area || { x: 22, y: 20, w: 56, h: 55 };
-        const w = pa.w * 0.5;
-        const h = (w * STAGE_ASPECT) / aspect;   // % of stage height
-        const item = { id: nextId++, src, name: file.name, aspect, w, x: pa.x + (pa.w - w) / 2, y: pa.y + Math.max(0, (pa.h - h) / 3) };
-        setItems((prev) => [...prev, item]);
-        setSelectedId(item.id);
+        await addSrc(await readFile(file), file.name);
       } catch {
         toast.error(`Couldn't read ${file.name}`);
       }
     }
     if (fileRef.current) fileRef.current.value = "";
   };
+
+  // Load an order: garment, colour, customer, position, notes and their artwork
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search);
+    const sid = q.get("order");
+    if (!sid) return;
+    const lineNo = Number(q.get("line") || 0);
+    (async () => {
+      let o;
+      try { o = await adminGetOrder(sid); } catch { toast.error("Couldn't load that order"); return; }
+      setOrder(o);
+      const lines = (o.items && o.items.length) ? o.items : [{ product_id: o.product_id, product_name: o.product_name, color: o.color, placements: o.placements, design_meta: o.design_meta }];
+      const l = lines[lineNo] || lines[0];
+      const dm = l.design_meta || {};
+      const name = ((o.delivery && o.delivery.name) || "").trim();
+      setDetails({
+        customer: name || o.customer_email_resolved || "",
+        position: positionLabel((l.placements || [])[0] || (dm.flow === "designer" ? "front" : ""), dm.logo_position),
+        size: "",
+        notes: [dm.notes, dm.print_notes, o.order_notes].filter(Boolean).join(" · ").slice(0, 120),
+      });
+      setMail({ subject: `Your proof - order ${o.ref}`, message: proofMessage({ name: name.split(" ")[0], ref: o.ref }) });
+      let full = null;
+      try {
+        full = await fetchProofProduct(l.product_id);
+        setProduct({ ...full, thumb: full.image });
+        const match = (full.colors || []).find((c) => c.name.toLowerCase() === String(l.color || "").toLowerCase());
+        const firstWithPhoto = (full.colors || []).find((c) => c.has_photo);
+        setColour(match ? match.name : firstWithPhoto ? firstWithPhoto.name : (full.colors?.[0]?.name || ""));
+      } catch {
+        toast.error(`Couldn't find "${l.product_name}" in the catalogue - search for the garment on the left.`);
+      }
+      const pa = (full && full.print_area) || { x: 22, y: 20, w: 56, h: 55 };
+      const small = /chest|breast|sleeve|neck/i.test(`${(l.placements || [])[0] || ""} ${dm.logo_position || ""}`);
+      const arts = Object.entries(dm).filter(([k, v]) => k.startsWith("art_") && k !== "art_pending" && v && !k.startsWith("art_mockup")
+        && !k.startsWith("art_original") && !/\.(pdf|ai|eps|psd)(\?|$)/i.test(v));
+      const skipped = Object.entries(dm).filter(([k, v]) => k.startsWith("art_") && v && /\.(pdf|ai|eps|psd)(\?|$)/i.test(v));
+      if (skipped.length) toast.message("The customer sent a PDF / AI / EPS file - open it from the order, save it as a PNG and add it here.");
+      for (const [k, v] of arts) {
+        try {
+          const img = await addSrc(await fetchOrderFileDataUrl(v), k.slice(4).replace(/[-_]/g, " "), pa, small);
+          if (img.naturalWidth < 900) setLowRes(`The customer's image is only ${img.naturalWidth} x ${img.naturalHeight} pixels, so it may print blurry.`);
+        } catch { toast.error(`Couldn't load the customer's file (${k.slice(4)})`); }
+      }
+      if (!arts.length && !skipped.length) toast.message("No artwork on this order line - upload it on the left.");
+    })();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!order) return;
+    const name = (((order.delivery && order.delivery.name) || "").trim().split(" ")[0]) || "";
+    setMail((m) => ({ ...m, message: proofMessage({ name, ref: order.ref, ...sendOpts }) }));
+  }, [sendOpts]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (lowRes) setSendOpts((o) => ({ ...o, betterArt: true })); }, [lowRes]);
 
   const updateItem = (id, patch) => setItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)));
   const removeItem = (id) => { setItems((prev) => prev.filter((it) => it.id !== id)); if (selectedId === id) setSelectedId(null); };
@@ -198,11 +286,7 @@ export default function AdminProofMaker() {
 
   const colourObj = (product?.colors || []).find((c) => c.name === colour);
 
-  const exportProof = async () => {
-    if (!product) { toast.error("Pick a product first"); return; }
-    if (!items.length) { toast.error("Add a logo or image first"); return; }
-    setExporting(true);
-    try {
+  const buildProof = async () => {
       const canvas = document.createElement("canvas");
       canvas.width = EXPORT_W;
       canvas.height = EXPORT_H + FOOTER_H;
@@ -289,6 +373,15 @@ export default function AdminProofMaker() {
 
       const blob = await new Promise((res) => canvas.toBlob(res, "image/png"));
       if (!blob) throw new Error("export failed");
+      return blob;
+  };
+
+  const exportProof = async () => {
+    if (!product) { toast.error("Pick a product first"); return; }
+    if (!items.length) { toast.error("Add a logo or image first"); return; }
+    setExporting(true);
+    try {
+      const blob = await buildProof();
       const slug = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40);
       const a = document.createElement("a");
       a.href = URL.createObjectURL(blob);
@@ -305,6 +398,23 @@ export default function AdminProofMaker() {
     }
   };
 
+  const sendProof = async () => {
+    if (!order) return;
+    if (!items.length) { toast.error("Add the logo first"); return; }
+    if (!window.confirm(`Email this proof to ${order.customer_email_resolved}?`)) return;
+    setSending(true);
+    try {
+      const blob = await buildProof();
+      const image = await readFile(blob);
+      const r = await adminSendProof(order.session_id, { image, subject: mail.subject, message: mail.message, label: `${product.name}${colour ? " - " + colour : ""}` });
+      toast.success(`Proof sent to ${r.to} - you'll get an email when they approve it`);
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Couldn't send the proof");
+    } finally {
+      setSending(false);
+    }
+  };
+
   const pa = product?.print_area;
   const ic = "w-full bg-white border border-[#e5e7eb] rounded-xl px-3 py-2 text-sm focus:outline-none focus:border-[#7bc67e]";
 
@@ -314,6 +424,13 @@ export default function AdminProofMaker() {
         <div className="text-xs uppercase tracking-[0.2em] text-[#7bc67e] font-extrabold">Admin</div>
         <h1 className="font-nunito font-black text-4xl mt-1">Proof maker</h1>
         <p className="text-[#4b5563] mt-2 max-w-2xl">Put a customer's logo on any product, in any colour, and download a watermarked proof to send them.</p>
+        {order && (
+          <div className="mt-4 bg-[#f0fdf4] border-2 border-[#dcfce7] rounded-2xl p-4 text-sm" data-testid="proof-order-banner">
+            Proof for order <strong>{order.ref}</strong> - {order.customer_email_resolved || "no email"}. The garment, colour and their artwork are loaded: check the size and position, then send it at the bottom left.
+            {(order.proofs || []).length > 0 && <div className="mt-1 text-[#4b5563]">Proofs already sent: {order.proofs.map((p) => `${new Date(p.at).toLocaleDateString("en-GB")} (${p.status === "approved" ? "approved" : p.status === "changes" ? "changes asked" : "waiting"})`).join(", ")}</div>}
+          </div>
+        )}
+        {lowRes && <div className="mt-3 bg-[#fff7ed] border-2 border-[#fed7aa] rounded-2xl p-3 text-sm" data-testid="proof-lowres">{lowRes} "Ask for a better image" has been ticked in the email.</div>}
 
         <div className="mt-8 grid lg:grid-cols-[minmax(0,380px)_minmax(0,1fr)] gap-8 items-start">
           {/* ---- Controls ---- */}
@@ -417,6 +534,19 @@ export default function AdminProofMaker() {
                 <button onClick={exportProof} disabled={exporting || !items.length} className="w-full inline-flex items-center justify-center gap-2 bg-[#1a1a1a] hover:bg-black disabled:opacity-40 text-white font-extrabold rounded-full py-3" data-testid="proof-download">
                   {exporting ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />} Download proof (PNG)
                 </button>
+                {order && (
+                  <Card title="5. Email it to the customer" hint={`To ${order.customer_email_resolved || "-"}. They get the proof attached plus an Approve / Ask for changes page. Replies come to your inbox.`}>
+                    <div className="space-y-2" data-testid="proof-send">
+                      <label className="flex items-center gap-2 text-sm font-bold"><input type="checkbox" checked={sendOpts.sorry} onChange={(e) => setSendOpts({ ...sendOpts, sorry: e.target.checked })} className="w-4 h-4 accent-[#7bc67e]" data-testid="proof-sorry" /> Say sorry for the delay (technical problem)</label>
+                      <label className="flex items-center gap-2 text-sm font-bold"><input type="checkbox" checked={sendOpts.betterArt} onChange={(e) => setSendOpts({ ...sendOpts, betterArt: e.target.checked })} className="w-4 h-4 accent-[#7bc67e]" data-testid="proof-betterart" /> Ask for a better image</label>
+                      <input value={mail.subject} onChange={(e) => setMail({ ...mail, subject: e.target.value })} className={ic} />
+                      <textarea value={mail.message} onChange={(e) => setMail({ ...mail, message: e.target.value })} rows={9} className={ic} data-testid="proof-message" />
+                      <button onClick={sendProof} disabled={sending || !items.length || !order.customer_email_resolved} className="w-full inline-flex items-center justify-center gap-2 bg-[#7bc67e] hover:bg-[#5eb062] disabled:opacity-40 text-[#1a1a1a] font-extrabold rounded-full py-3" data-testid="proof-send-btn">
+                        {sending ? <Loader2 size={16} className="animate-spin" /> : <Send size={16} />} Email proof to customer
+                      </button>
+                    </div>
+                  </Card>
+                )}
               </div>
             )}
           </div>

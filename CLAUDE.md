@@ -440,6 +440,13 @@ frontend/src/
   optional customer email incl. tracking link), tracking number + carrier, `admin_notes` (shop only), "Email customer"
   (reply-to shop, logged in `emails_sent`). Invoice details in db.settings `invoice_settings` (Admin > Orders > Invoice
   details). Designer has a "Print notes" box (design_meta.notes); Stripe's box reads "Logo size, print notes or deadline".
+  Proofs from orders (Dec 2026): "Make proof" per order line -> /admin/proof-maker?order=<sid>&line=<n> preloads garment,
+  colour, customer, position, notes + the customer's image files (fetched via the API so the canvas exports; PDFs/AI must
+  be added by hand; under 900px wide = low-res warning). "Email proof to customer" (POST /admin/orders/{sid}/send-proof):
+  PNG saved to R2 `proofs/...`, emailed as attachment + link to GET /api/proofs/{token} (Railway-served page with Approve /
+  Ask for changes FORM buttons - POST only, so email link-scanners can't approve). Order gets `proofs` [{token,status,
+  changes}], `proof_status` (sent/approved/changes), fulfilment proof_sent; shop is emailed on approve/changes.
+  Message ticks: "sorry for the delay (technical problem)" + "ask for a better image"; same templates in Email customer.
 
 ## 6. Known gotchas / debugging lessons (all learned the hard way)
 

@@ -1102,6 +1102,21 @@ export async function adminSaveInvoiceSettings(values) {
   const { data } = await api.put("/admin/invoice-settings", values);
   return data;
 }
+export async function adminGetOrder(sessionId) {
+  const { data } = await api.get(`/admin/orders/${encodeURIComponent(sessionId)}`);
+  return data;
+}
+export async function adminSendProof(sessionId, body) {
+  const { data } = await api.post(`/admin/orders/${encodeURIComponent(sessionId)}/send-proof`, body);
+  return data;
+}
+// A customer's file (/api/uploads/artwork/..., /api/designer/artwork/...) as a data URL,
+// fetched through the API so the proof canvas can be exported.
+export async function fetchOrderFileDataUrl(path) {
+  const rel = String(path).replace(/^.*?\/api\//, "/");
+  const { data } = await api.get(rel, { responseType: "blob" });
+  return await new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(r.result); r.onerror = reject; r.readAsDataURL(data); });
+}
 export async function adminEmailHealth() {
   const { data } = await api.get("/admin/email-health");
   return data;

@@ -33,7 +33,7 @@ async def _record(res: Dict, to: List[str], subject: str) -> None:
 
 
 async def send_email(*, to: List[str], subject: str, html: str,
-                     reply_to: Optional[str] = None) -> Dict:
+                     reply_to: Optional[str] = None, attachments: Optional[List[Dict]] = None) -> Dict:
     """Send a transactional email via Resend. Returns {ok, id?, error?}."""
     api_key = await _get_integration_value("resend_api_key")
     if not api_key:
@@ -45,6 +45,8 @@ async def send_email(*, to: List[str], subject: str, html: str,
     params = {"from": sender, "to": to, "subject": subject, "html": html}
     if reply_to:
         params["reply_to"] = reply_to
+    if attachments:   # [{"filename": "proof.png", "content": <base64 str>}]
+        params["attachments"] = attachments
     try:
         sent = await asyncio.to_thread(resend.Emails.send, params)
         res = {"ok": True, "id": (sent or {}).get("id")}

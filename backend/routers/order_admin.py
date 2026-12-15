@@ -294,3 +294,162 @@ async def shipping_csv(ids: str):
                     o.get("total_quantity") or "", d.get("method") or ""])
     return Response(content=buf.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": f"attachment; filename=parcel2go-{datetime.now().strftime('%Y-%m-%d')}.csv"})
+
+
+# ---------------------------------------------------------------------------
+# Proofs: made in Admin > Proof maker from an order, emailed to the customer
+# with an Approve / Ask for changes page (a button, not a bare link, so email
+# link-scanners can't approve by just opening it).
+# ---------------------------------------------------------------------------
+import base64 as _b64
+import secrets
+import uuid
+from urllib.parse import parse_qs
+
+from fastapi import Request
+from fastapi.responses import HTMLResponse
+
+
+def _api_base() -> str:
+    from server import _backend_public_url
+    return _backend_public_url()
+
+
+@api_router.get("/admin/orders/{sid}", dependencies=[Depends(require_admin)])
+async def get_one_order(sid: str):
+    o = await db.payment_transactions.find_one({"session_id": sid})
+    if not o:
+        raise HTTPException(404, "Order not found")
+    o.pop("_id", None)
+    o.pop("tracking", None)
+    o["ref"] = order_ref(o)
+    o["customer_email_resolved"] = customer_email_of(o)
+    return o
+
+
+class ProofIn(BaseModel):
+    image: str            # data:image/png;base64,...
+    subject: str
+    message: str
+    label: Optional[str] = None   # e.g. "Gildan hoodie - Black"
+
+
+@api_router.post("/admin/orders/{sid}/send-proof", dependencies=[Depends(require_admin)])
+async def send_proof(sid: str, payload: ProofIn):
+    from server import _storage_put_async
+    o = await db.payment_transactions.find_one({"session_id": sid})
+    if not o:
+        raise HTTPException(404, "Order not found")
+    to = customer_email_of(o)
+    if not to:
+        raise HTTPException(400, "There's no email address on this order")
+    if not payload.image.startswith("data:image/png;base64,") or len(payload.image) > 25_000_000:
+        raise HTTPException(400, "The proof image is missing or too big")
+    raw = _b64.b64decode(payload.image.split(",", 1)[1])
+    token = secrets.token_urlsafe(24)
+    path = f"proofs/{sid[-12:]}/{uuid.uuid4().hex}.png"
+    await _storage_put_async(path, raw, "image/png")
+    view = f"{_api_base()}/api/proofs/{token}"
+    e = html.escape
+    paras = "".join(f"<p>{e(p).replace(chr(10), '<br>')}</p>" for p in payload.message.strip().split("\n\n") if p.strip())
+    body = (paras
+            + f"<p style='margin:18px 0'><a href='{view}' style='background:#7bc67e;color:#1a1a1a;font-weight:900;"
+              "padding:12px 22px;border-radius:999px;text-decoration:none;display:inline-block'>View &amp; approve your proof</a></p>"
+            + "<p style='font-size:13px;color:#4b5563'>Your proof is also attached. Nothing is printed until you approve it - "
+              "if you'd like changes, use the button above or just reply to this email.</p>"
+            + f"<p style='font-size:13px;color:#4b5563'>Order reference: {order_ref(o)}</p>")
+    subject = (payload.subject.strip() or f"Your proof for order {order_ref(o)}")[:200]
+    res = await send_email(to=[to], subject=subject, html=email_wrap(subject, body),
+                           reply_to=await shop_notification_recipient(),
+                           attachments=[{"filename": f"proof-{order_ref(o)}.png", "content": _b64.b64encode(raw).decode()}])
+    await _log_email(sid, subject, "proof", res)
+    if not res.get("ok"):
+        raise HTTPException(502, f"Email didn't send: {res.get('error')}")
+    proof = {"token": token, "path": path, "at": _now(), "label": (payload.label or "")[:120], "status": "sent"}
+    await db.payment_transactions.update_one({"session_id": sid}, {
+        "$push": {"proofs": proof},
+        "$set": {"fulfilment": "proof_sent", "fulfilment_at.proof_sent": _now(), "proof_status": "sent"}})
+    await db.proof_links.insert_one({"token": token, "session_id": sid, "path": path, "at": _now()})
+    return {"ok": True, "to": to}
+
+
+async def _proof(token: str) -> Dict:
+    p = await db.proof_links.find_one({"token": token})
+    if not p:
+        raise HTTPException(404, "This proof link isn't valid")
+    return p
+
+
+@api_router.get("/proofs/{token}.png")
+async def proof_image(token: str):
+    from server import _storage_get
+    p = await _proof(token)
+    data, _ = await asyncio.to_thread(_storage_get, p["path"])
+    return Response(content=data, media_type="image/png", headers={"Cache-Control": "private, max-age=86400", "X-Content-Type-Options": "nosniff"})
+
+
+def _page(title: str, inner: str) -> HTMLResponse:
+    return HTMLResponse(f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{html.escape(title)} - Your Own Print</title><meta name="robots" content="noindex">
+<style>body{{margin:0;font-family:Arial,sans-serif;background:#f8fafc;color:#1a1a1a}} .w{{max-width:640px;margin:0 auto;padding:20px}}
+.top{{background:#7bc67e;font-weight:900;padding:14px 20px;font-size:18px}} img{{width:100%;border-radius:12px;border:1px solid #e5e7eb;background:#fff}}
+button{{font:inherit;font-weight:900;border:0;border-radius:999px;padding:14px 24px;cursor:pointer;width:100%;margin-top:10px}}
+.ok{{background:#7bc67e;color:#1a1a1a}} .ch{{background:#1a1a1a;color:#fff}} textarea{{width:100%;box-sizing:border-box;font:inherit;padding:10px;border-radius:10px;border:1px solid #d1d5db;margin-top:8px}}
+.card{{background:#fff;border-radius:16px;padding:18px;margin-top:14px;border:2px solid #dcfce7}}</style></head>
+<body><div class="top">Your Own Print</div><div class="w">{inner}</div></body></html>""")
+
+
+@api_router.get("/proofs/{token}", response_class=HTMLResponse)
+async def proof_page(token: str):
+    p = await _proof(token)
+    o = await db.payment_transactions.find_one({"session_id": p["session_id"]}, {"session_id": 1, "proofs": 1}) or {}
+    this = next((x for x in o.get("proofs") or [] if x.get("token") == token), {})
+    status = this.get("status")
+    done = ("<div class='card'><strong>Thanks - you approved this proof"
+            f"{' on ' + this['approved_at'][:10] if this.get('approved_at') else ''}.</strong> We'll get it printed.</div>") if status == "approved" else (
+           "<div class='card'><strong>Thanks - we've got your changes</strong> and will send a new proof.</div>" if status == "changes" else "")
+    form = "" if status in ("approved",) else f"""
+      <form method="post" action="/api/proofs/{token}/approve"><button class="ok">Approve - please print it</button></form>
+      <div class="card"><strong>Want something changed?</strong>
+        <form method="post" action="/api/proofs/{token}/changes"><textarea name="text" rows="4" maxlength="2000" placeholder="e.g. make the logo a bit smaller, move it 2cm higher" required></textarea>
+        <button class="ch">Send my changes</button></form></div>"""
+    return _page("Your proof", f"<h2>Your proof - order {order_ref(o)}</h2>"
+                 f"<img src='/api/proofs/{token}.png' alt='Your proof'>{done}{form}"
+                 "<p style='font-size:13px;color:#4b5563;margin-top:16px'>Colours on screen are a guide. Questions? Email info@yourownprint.co.uk</p>")
+
+
+async def _proof_update(token: str, status: str, text: str = "") -> Dict:
+    p = await _proof(token)
+    sid = p["session_id"]
+    upd = {"proofs.$.status": status, f"proofs.$.{status}_at": _now(), "proof_status": status}
+    if text:
+        upd["proofs.$.changes"] = text[:2000]
+    await db.payment_transactions.update_one({"session_id": sid, "proofs.token": token}, {"$set": upd})
+    o = await db.payment_transactions.find_one({"session_id": sid}) or {}
+    shop = await shop_notification_recipient()
+    if shop:
+        what = "APPROVED" if status == "approved" else "wants changes"
+        body = (f"<p>Order <strong>{order_ref(o)}</strong> ({html.escape(customer_email_of(o) or '-')}): the customer <strong>{what}</strong>.</p>"
+                + (f"<p><strong>Changes:</strong> {html.escape(text)}</p>" if text else "")
+                + f"<p><img src='{_api_base()}/api/proofs/{token}.png' style='max-width:320px;border:1px solid #ddd'></p>")
+        await send_email(to=[shop], subject=f"[Proof {what}] {order_ref(o)}", html=email_wrap(f"Proof {what}", body),
+                         reply_to=customer_email_of(o))
+    return o
+
+
+@api_router.post("/proofs/{token}/approve", response_class=HTMLResponse)
+async def proof_approve(token: str):
+    o = await _proof_update(token, "approved")
+    return _page("Proof approved", f"<h2>Thank you!</h2><div class='card'>Your proof for order <strong>{order_ref(o)}</strong> is approved. "
+                 "We'll print it and let you know when it's on its way.</div>")
+
+
+@api_router.post("/proofs/{token}/changes", response_class=HTMLResponse)
+async def proof_changes(token: str, request: Request):
+    form = parse_qs((await request.body()).decode("utf-8", "ignore"))
+    text = (form.get("text") or [""])[0].strip()
+    if not text:
+        return await proof_page(token)
+    o = await _proof_update(token, "changes", text)
+    return _page("Changes sent", f"<h2>Thanks - got it</h2><div class='card'>We'll make your changes and send a new proof for order "
+                 f"<strong>{order_ref(o)}</strong>.</div>")

@@ -166,6 +166,8 @@ export default function AdminOrders() {
                   <div className="font-extrabold text-amber-400">£{Number(o.amount_paid ?? o.amount ?? 0).toFixed(2)}</div>
                   <StatusBadge status={o.payment_status} />
                   {o.payment_status === "paid" && <div className={`mt-1 inline-block ml-1 px-2 py-0.5 rounded text-[10px] uppercase tracking-wider font-bold ${stageOf(o).cls}`}>{stageOf(o).label}</div>}
+                  {o.payment_status === "paid" && o.proof_status && <div className={`mt-1 text-[10px] font-bold ${o.proof_status === "approved" ? "text-emerald-300" : o.proof_status === "changes" ? "text-amber-300" : "text-sky-300"}`}>
+                    Proof: {o.proof_status === "approved" ? "APPROVED - ready to print" : o.proof_status === "changes" ? "customer wants changes" : "sent, waiting"}</div>}
                   {o.payment_status === "paid" && <OrderEmailStatus o={o} />}
                 </div>
               </div>
@@ -179,6 +181,19 @@ export default function AdminOrders() {
     </div>
   );
 }
+
+const firstName = (o) => (((o.delivery && o.delivery.name) || "").trim().split(" ")[0]) || "";
+const SIGN = "\n\nThanks,\nTim\nYour Own Print";
+const TEMPLATES = {
+  sorry: { label: "Sorry for the delay", subject: (ref) => `Your order ${ref} - sorry for the delay`,
+    body: (n, ref) => `Hi${n ? " " + n : ""},\n\nI'm sorry for the delay with your order (${ref}). We had a technical problem with our order system, which is now fixed, and your order is being worked on now. We'll send you a proof to approve shortly.\n\nThank you for your patience.${SIGN}` },
+  art: { label: "Need a better image", subject: (ref) => `Your order ${ref} - could you send a clearer image?`,
+    body: (n, ref) => `Hi${n ? " " + n : ""},\n\nThanks for your order (${ref}). The image we received is quite small / low quality, so it may print a little blurry.\n\nIf you have a bigger or clearer version - ideally a PNG with a see-through background, or a PDF - could you reply to this email with it? If not, no problem: we'll print the best we can and send you a proof first.${SIGN}` },
+  both: { label: "Sorry + better image", subject: (ref) => `Your order ${ref} - update and a quick question`,
+    body: (n, ref) => `Hi${n ? " " + n : ""},\n\nI'm sorry for the delay with your order (${ref}) - we had a technical problem with our order system, which is now fixed.\n\nOne quick question: the image we received is quite small / low quality, so it may print a little blurry. If you have a bigger or clearer version (ideally a PNG with a see-through background, or a PDF), could you reply with it? If not, we'll print the best we can and send you a proof first.\n\nThank you for your patience.${SIGN}` },
+  ready: { label: "Ready to collect", subject: (ref) => `Your order ${ref} is ready`,
+    body: (n, ref) => `Hi${n ? " " + n : ""},\n\nGood news - your order (${ref}) is ready to collect.${SIGN}` },
+};
 
 // Progress, tracking, your own notes and an email to the customer - under each paid order.
 function OrderTools({ o, onChange }) {
@@ -249,6 +264,12 @@ function OrderTools({ o, onChange }) {
       {open === "email" && (
         <div className="mt-2 space-y-1.5">
           <div className="text-zinc-400">To <strong className="text-zinc-200">{email}</strong> - their reply comes back to your inbox.</div>
+          <div className="flex flex-wrap gap-1.5">
+            <span className="text-zinc-500">Start from:</span>
+            {Object.entries(TEMPLATES).map(([k, t]) => (
+              <button key={k} type="button" onClick={() => { setSubject(t.subject(refOf(o))); setMsg(t.body(firstName(o), refOf(o))); }} className="bg-zinc-800 hover:bg-zinc-700 rounded-full px-2.5 py-1">{t.label}</button>
+            ))}
+          </div>
           <input value={subject} onChange={(e) => setSubject(e.target.value)} className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-1.5" />
           <textarea value={msg} onChange={(e) => setMsg(e.target.value)} rows={5} placeholder={"Hi,\n\nThanks for your order. Quick question about your logo..."} className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2" data-testid={`order-email-msg-${o.id}`} />
           <button disabled={busy || !msg.trim()} onClick={send} className="bg-emerald-600 text-white font-bold rounded-lg px-3 py-1.5" data-testid={`order-email-send-${o.id}`}>{busy ? "Sending..." : "Send email"}</button>
@@ -498,10 +519,14 @@ function OrderDetails({ o }) {
     <details className="mt-3 group" data-testid={`admin-order-details-${o.id}`}>
       <summary className="cursor-pointer text-xs font-bold text-emerald-400 hover:underline list-none">Show what was ordered{flagged && <span className="ml-2 text-amber-300">· has customer notes / artwork to come</span>}</summary>
       <div className="mt-2 space-y-2 text-xs text-zinc-300">
+        {(o.proofs || []).filter((p) => p.changes).map((p, i) => <div key={i} className="bg-amber-950/40 border border-amber-700 rounded-lg p-3 text-amber-200"><strong>Proof changes asked ({new Date(p.changes_at || p.at).toLocaleDateString("en-GB")}):</strong> {p.changes}</div>)}
         {o.order_notes && <div className="bg-amber-950/40 border border-amber-700 rounded-lg p-3 text-amber-200" data-testid={`admin-order-notes-${o.id}`}><strong>Customer&apos;s notes at checkout:</strong> {o.order_notes}</div>}
         {lines.map((l, i) => (
           <div key={i} className="bg-zinc-950 border border-zinc-800 rounded-lg p-3 space-y-0.5">
-            <div className="font-bold text-zinc-100">{l.name}</div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-bold text-zinc-100">{l.name}</div>
+              {o.payment_status === "paid" && <a href={`/admin/proof-maker?order=${encodeURIComponent(o.session_id)}&line=${i}`} className="shrink-0 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-lg px-2.5 py-1" data-testid={`make-proof-${o.id}-${i}`}>Make proof</a>}
+            </div>
             {l.color && <div>Colour: {l.color}</div>}
             {l.size_qtys && Object.keys(l.size_qtys).length > 0 && <div>Sizes: {Object.entries(l.size_qtys).map(([sz, q]) => `${q}×${sz}`).join(", ")}</div>}
             {l.dm && l.dm.pack_sizes_text && <div className="text-amber-300">Pack size split: {l.dm.pack_sizes_text}</div>}
