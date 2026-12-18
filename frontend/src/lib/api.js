@@ -1106,6 +1106,14 @@ export async function adminGetOrder(sessionId) {
   const { data } = await api.get(`/admin/orders/${encodeURIComponent(sessionId)}`);
   return data;
 }
+export async function adminSaveProofDraft(sessionId, line, draft) {
+  const { data } = await api.post(`/admin/orders/${encodeURIComponent(sessionId)}/proof-draft`, { line, draft });
+  return data;
+}
+export async function adminDeleteProofDraft(sessionId, line) {
+  const { data } = await api.delete(`/admin/orders/${encodeURIComponent(sessionId)}/proof-draft/${line}`);
+  return data;
+}
 export async function adminSendProof(sessionId, body) {
   const { data } = await api.post(`/admin/orders/${encodeURIComponent(sessionId)}/send-proof`, body);
   return data;

@@ -3,11 +3,15 @@ import {
   adminListOrders, adminEmailHealth, adminResendOrderEmail, adminSendTestEmail, mediaUrl,
   adminOrdersPrintData, adminSetOrderStage, adminBulkOrderStage, adminSaveOrderNote, adminEmailOrderCustomer,
   adminDownloadShippingCsv, adminGetInvoiceSettings, adminSaveInvoiceSettings,
+  fetchProofProduct, fetchOrderFileDataUrl, adminSaveProofDraft,
 } from "../lib/api";
+import { positionLabel, proofMessage, orderLines, lineArtFiles, autoPlace, isSmallPosition, customerFirstName, wantedSize, DEFAULT_PRINT_AREA } from "../lib/proofs";
+import { checkArtwork, isLargePosition } from "../lib/artQuality";
 import { toast } from "sonner";
 
 const STATUS_TABS = [
   { key: "todo", label: "To do" },
+  { key: "drafts", label: "Proofs to check" },
   { key: "paid", label: "All paid" },
   { key: "all", label: "Everything" },
   { key: "pending", label: "Pending" },
@@ -30,6 +34,7 @@ export default function AdminOrders() {
   const [status, setStatus] = useState("todo");
   const [picked, setPicked] = useState([]);
   const [busy, setBusy] = useState("");
+  const [draftSorry, setDraftSorry] = useState(true);
 
   const load = async (s) => {
     setLoading(true);
@@ -53,6 +58,55 @@ export default function AdminOrders() {
   const patch = (sid, upd) => setOrders((os) => os.map((o) => (o.session_id === sid ? { ...o, ...upd } : o)));
 
   const orderLabel = (o) => o.product_name || (o.flow ? `${o.flow} order` : o.kind === "cart" ? `Basket order (${(o.items || []).length} item${(o.items || []).length === 1 ? "" : "s"})` : "Order");
+
+  // Make a draft proof for every line with an image, on ticked orders (or all paid
+  // orders shown) that have no proof sent or drafted yet. Nothing is emailed.
+  const doDrafts = async () => {
+    const pool = orders.filter((o) => o.payment_status === "paid" && (picked.length ? picked.includes(o.session_id) : true)
+      && !(o.proofs || []).length && !Object.keys(o.proof_drafts || {}).length);
+    if (!pool.length) return toast.error(picked.length ? "Those orders already have a proof sent or drafted" : "Every order here already has a proof sent or drafted");
+    setBusy("drafts");
+    const products = {};
+    let made = 0, noArt = 0;
+    try {
+      for (const [n, o] of pool.entries()) {
+        setBusy(`drafts:${n + 1}/${pool.length}`);
+        const lines = orderLines(o);
+        for (const [li, l] of lines.entries()) {
+          const { images } = lineArtFiles(l);
+          if (!images.length || !l.product_id) { noArt++; continue; }
+          try {
+            if (!products[l.product_id]) products[l.product_id] = await fetchProofProduct(l.product_id);
+            const prod = products[l.product_id];
+            const dm = l.design_meta || {};
+            const small = isSmallPosition(`${(l.placements || [])[0] || ""} ${dm.logo_position || ""}`);
+            const items = [], issues = [];
+            for (const f of images) {
+              const src = await fetchOrderFileDataUrl(f.url);
+              const r = await checkArtwork(src, { large: !small && isLargePosition(f.key) });
+              r.warnings.forEach((w) => issues.push({ ...w, file: f.name }));
+              const aspect = r.width && r.height ? r.width / r.height : 1;
+              items.push({ url: f.url, name: f.name, ...autoPlace(prod.print_area || DEFAULT_PRINT_AREA, aspect, small) });
+            }
+            const match = (prod.colors || []).find((c) => c.name.toLowerCase() === String(l.color || "").toLowerCase());
+            const sendOpts = { sorry: draftSorry, betterArt: issues.some((w) => w.code === "tiny" || w.code === "small"), cutOff: issues.some((w) => w.code === "cutoff") };
+            const name = ((o.delivery && o.delivery.name) || "").trim();
+            const draft = {
+              product_id: l.product_id, colour: match ? match.name : (l.color || ""), items, issues, sendOpts, watermark: true,
+              details: { customer: name || custEmail(o), position: positionLabel((l.placements || [])[0] || (dm.flow === "designer" ? "front" : ""), dm.logo_position),
+                size: wantedSize(l), notes: [dm.notes, dm.print_notes, o.order_notes].filter(Boolean).join(" · ").slice(0, 120) },
+              mail: { subject: `Your proof - order ${refOf(o)}`, message: proofMessage({ name: customerFirstName(o), ref: refOf(o), ...sendOpts }) },
+            };
+            await adminSaveProofDraft(o.session_id, li, draft);
+            patch(o.session_id, { proof_drafts: { ...(o.proof_drafts || {}), [li]: draft } });
+            o.proof_drafts = { ...(o.proof_drafts || {}), [li]: draft };
+            made++;
+          } catch { noArt++; }
+        }
+      }
+      toast.success(`${made} draft proof${made === 1 ? "" : "s"} made${noArt ? ` - ${noArt} item${noArt === 1 ? "" : "s"} had no image to use (make those by hand)` : ""}. Nothing has been emailed yet.`);
+    } finally { setBusy(""); }
+  };
 
   const doPrint = async (kind) => {
     if (!picked.length) return toast.error("Tick the orders first");
@@ -131,6 +185,9 @@ export default function AdminOrders() {
             </label>
             <button onClick={() => doPrint("invoice")} disabled={!!busy} className="bg-amber-400 text-zinc-950 font-bold rounded-lg px-3 py-1.5" data-testid="print-invoices">{busy === "invoice" ? "..." : "Print invoices"}</button>
             <button onClick={() => doPrint("job")} disabled={!!busy} className="bg-zinc-100 text-zinc-950 font-bold rounded-lg px-3 py-1.5" data-testid="print-jobsheets">{busy === "job" ? "..." : "Print job sheets"}</button>
+            <button onClick={doDrafts} disabled={!!busy} className="bg-emerald-600 text-white font-bold rounded-lg px-3 py-1.5" data-testid="make-drafts"
+              title="Puts each customer's image on their garment as a draft proof for you to check. Nothing is emailed.">{busy.startsWith("drafts") ? `Making drafts ${busy.split(":")[1] || ""}...` : `Make draft proofs${picked.length ? "" : " (all)"}`}</button>
+            <label className="flex items-center gap-1 text-xs text-zinc-400"><input type="checkbox" checked={draftSorry} onChange={(e) => setDraftSorry(e.target.checked)} data-testid="drafts-sorry" /> say sorry for the delay</label>
             <button onClick={doCsv} disabled={!!busy} className="bg-sky-600 text-white font-bold rounded-lg px-3 py-1.5" data-testid="shipping-csv">{busy === "csv" ? "..." : "Parcel2Go file (CSV)"}</button>
             <span className="text-zinc-500 ml-1">Mark as:</span>
             {STAGES.filter((x) => x.key !== "new").map((x) => (
@@ -166,6 +223,8 @@ export default function AdminOrders() {
                   <div className="font-extrabold text-amber-400">£{Number(o.amount_paid ?? o.amount ?? 0).toFixed(2)}</div>
                   <StatusBadge status={o.payment_status} />
                   {o.payment_status === "paid" && <div className={`mt-1 inline-block ml-1 px-2 py-0.5 rounded text-[10px] uppercase tracking-wider font-bold ${stageOf(o).cls}`}>{stageOf(o).label}</div>}
+                  {o.payment_status === "paid" && Object.keys(o.proof_drafts || {}).length > 0 && <div className="mt-1 text-[10px] font-bold text-amber-300" data-testid="draft-badge">Draft proof ready - check & send</div>}
+                  {o.payment_status === "paid" && Object.values(o.proof_drafts || {}).some((d) => (d.issues || []).length) && <div className="text-[10px] font-bold text-orange-300">Image problem spotted</div>}
                   {o.payment_status === "paid" && o.proof_status && <div className={`mt-1 text-[10px] font-bold ${o.proof_status === "approved" ? "text-emerald-300" : o.proof_status === "changes" ? "text-amber-300" : "text-sky-300"}`}>
                     Proof: {o.proof_status === "approved" ? "APPROVED - ready to print" : o.proof_status === "changes" ? "customer wants changes" : "sent, waiting"}</div>}
                   {o.payment_status === "paid" && <OrderEmailStatus o={o} />}
@@ -467,7 +526,7 @@ const DM_OWN_ROWS = ["pack_sizes_text", "pack_sizes", "garment_name", "design_im
 const DM_LABELS = { notes: "Customer notes", art_pending: "Artwork", team_name: "Team", set: "Kit", roster: "Players",
   kit_socks: "Socks", kit_names: "Names & numbers", kit_type: "Kit", front_text: "Front wording", back_text: "Back wording",
   print_colour: "Name & number colour", names: "Names", staff: "Staff", event_date: "Event date", front_sponsor: "Front sponsor",
-  names_numbers: "Names & numbers" };
+  names_numbers: "Names & numbers", print_sizes: "Exact print size", art_check: "Image check" };
 const isArtKey = (k) => k.startsWith("art_") && k !== "art_pending";
 function dmExtra(dm) {
   const out = [];
@@ -525,7 +584,9 @@ function OrderDetails({ o }) {
           <div key={i} className="bg-zinc-950 border border-zinc-800 rounded-lg p-3 space-y-0.5">
             <div className="flex items-center justify-between gap-2">
               <div className="font-bold text-zinc-100">{l.name}</div>
-              {o.payment_status === "paid" && <a href={`/admin/proof-maker?order=${encodeURIComponent(o.session_id)}&line=${i}`} className="shrink-0 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-lg px-2.5 py-1" data-testid={`make-proof-${o.id}-${i}`}>Make proof</a>}
+              {o.payment_status === "paid" && ((o.proof_drafts || {})[i]
+                ? <a href={`/admin/proof-maker?order=${encodeURIComponent(o.session_id)}&line=${i}`} className="shrink-0 bg-amber-400 hover:bg-amber-300 text-zinc-950 font-bold rounded-lg px-2.5 py-1" data-testid={`check-draft-${o.id}-${i}`}>Check & send draft proof</a>
+                : <a href={`/admin/proof-maker?order=${encodeURIComponent(o.session_id)}&line=${i}`} className="shrink-0 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded-lg px-2.5 py-1" data-testid={`make-proof-${o.id}-${i}`}>Make proof</a>)}
             </div>
             {l.color && <div>Colour: {l.color}</div>}
             {l.size_qtys && Object.keys(l.size_qtys).length > 0 && <div>Sizes: {Object.entries(l.size_qtys).map(([sz, q]) => `${q}×${sz}`).join(", ")}</div>}

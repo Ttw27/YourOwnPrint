@@ -12,6 +12,7 @@ import NeedHelpCTA from "../components/bold/NeedHelpCTA";
 import TeamKitConfigurator from "../components/bold/TeamKitConfigurator";
 import PlacementDesignerModal from "../components/bold/PlacementDesignerModal";
 import { DEFAULT_PLACEMENT_AREAS } from "../components/bold/SimplePrintCanvas";
+import { checkArtwork, isLargePosition, summariseChecks } from "../lib/artQuality";
 import { api, uploadOrderArtwork, ARTWORK_ACCEPT, readArtworkFile, isPreviewableArt, fetchReviewsAggregate, fetchPlacements, createCheckout, fetchProductBulkTiers, fetchAllowedPlacements, fetchProductQA, postProductQuestion, fetchAlsoBought, fetchMatchWith } from "../lib/api";
 import { useCart } from "../context/CartContext";
 import { toast } from "sonner";
@@ -104,6 +105,8 @@ export default function ProductDetail() {
   const [artwork, setArtwork] = useState({}); // { 'left-breast': dataUrl, ... }
   // "I'll email my artwork" (positions without a file are sent as art_pending) + free-text print notes
   const [artLater, setArtLater] = useState(false);
+  const [artChecks, setArtChecks] = useState({});   // { placement: {width, height, warnings} } - image quality warnings
+  const [printSizes, setPrintSizes] = useState({}); // { placement: {w, h} } exact print size in cm, optional
   const [printNotes, setPrintNotes] = useState("");
   const [checkingOut, setCheckingOut] = useState(false);
 
@@ -166,6 +169,8 @@ export default function ProductDetail() {
         setArtwork({});
         setArtLater(false);
         setPrintNotes("");
+        setPrintSizes({});
+        setArtChecks({});
       })
       .catch((e) => setErr(e?.response?.status === 404 ? "Product not found" : "Could not load product"))
       .finally(() => setLoading(false));
@@ -234,11 +239,17 @@ export default function ProductDetail() {
   };
 
   // Artwork upload - auto-resize to <800px
+  const runArtCheck = (pid, url) => {
+    checkArtwork(url, { large: isLargePosition(pid) })
+      .then((r) => setArtChecks((prev) => ({ ...prev, [pid]: r })))
+      .catch(() => {});
+  };
   const onPickArtwork = (pid, file, isDataUrl) => {
     if (!file) return;
     if (isDataUrl) {
       // Already a flattened PNG data URL from the "Design your print" canvas - use as-is.
       setArtwork(prev => ({ ...prev, [pid]: file }));
+      setArtChecks((prev) => { const n = { ...prev }; delete n[pid]; return n; });
       return;
     }
     if (!/^image\/(png|jpe?g|webp|gif)$/.test(file.type)) {
@@ -247,11 +258,19 @@ export default function ProductDetail() {
       readArtworkFile(file).then((url) => setArtwork(prev => ({ ...prev, [pid]: url }))).catch(() => toast.error("Couldn't read that file"));
       return;
     }
+    if (file.size > 15_000_000) { toast.error("That file is over 15MB - please email it to us instead"); return; }
+    if (file.size <= 12_000_000) {
+      // Keep the customer's original file - shrinking it made big prints blurry.
+      readArtworkFile(file).then((url) => { setArtwork(prev => ({ ...prev, [pid]: url })); runArtCheck(pid, url); })
+        .catch(() => toast.error("Couldn't read that file"));
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => {
+      runArtCheck(pid, reader.result);
       const img = new Image();
       img.onload = () => {
-        const max = 1000;
+        const max = 3000;
         const sc = Math.min(1, max / Math.max(img.width, img.height));
         const w = Math.round(img.width * sc), h = Math.round(img.height * sc);
         const c = document.createElement("canvas"); c.width = w; c.height = h;
@@ -262,8 +281,10 @@ export default function ProductDetail() {
     };
     reader.readAsDataURL(file);
   };
-  const removeArtwork = (pid) =>
+  const removeArtwork = (pid) => {
     setArtwork(prev => { const next = { ...prev }; delete next[pid]; return next; });
+    setArtChecks(prev => { const next = { ...prev }; delete next[pid]; return next; });
+  };
 
   const totalQty = useMemo(() => Object.values(sizeQtys).reduce((a, b) => a + (Number(b) || 0), 0), [sizeQtys]);
   // Bundle sets: each print position is printed on every item in the set, so it's
@@ -380,10 +401,19 @@ export default function ProductDetail() {
   );
   const allUploadedNow = selectedPlacements.length > 0 && selectedPlacements.every((p) => artwork[p]);
   // extra order details: print notes + positions whose file the customer will email
+  const cmText = (v) => { const n = parseFloat(String(v || "").replace(",", ".")); return n > 0 && n < 200 ? `${Math.round(n * 10) / 10}cm` : ""; };
+  const sizesText = selectedPlacements.map((p) => {
+    const z = printSizes[p] || {};
+    const w = cmText(z.w), h = cmText(z.h);
+    return w || h ? `${placementById[p]?.label || p}: ${[w && `${w} wide`, h && `${h} high`].filter(Boolean).join(" x ")}` : "";
+  }).filter(Boolean).join(" | ");
+  const checksText = selectedPlacements.map((p) => (artwork[p] ? summariseChecks(placementById[p]?.label || p, artChecks[p]) : "")).filter(Boolean).join(" | ");
   const orderNotesMeta = () => {
     const pending = artLater ? selectedPlacements.filter((p) => !artwork[p]) : [];
     return {
       ...(printNotes.trim() ? { notes: printNotes.trim().slice(0, 600) } : {}),
+      ...(sizesText ? { print_sizes: sizesText } : {}),
+      ...(checksText ? { art_check: checksText } : {}),
       ...(pending.length ? { art_pending: `Customer will email artwork for: ${pending.map((p) => placementById[p]?.label || p).join(", ")}` } : {}),
     };
   };
@@ -758,6 +788,35 @@ export default function ProductDetail() {
                         <span><strong>I&apos;ll email my artwork after ordering</strong> - or ask us to tidy up / design it. Reply to your order email or send it to info@yourownprint.co.uk; nothing prints until you&apos;ve approved your free proof.</span>
                       </label>
                     )}
+                    {selectedPlacements.some((p) => artwork[p] && artChecks[p]?.warnings?.length) && (
+                      <div className="mt-3 bg-[#fff7ed] border-2 border-[#fed7aa] rounded-xl p-3 text-sm space-y-1.5" data-testid="art-quality-warning">
+                        <div className="font-nunito font-extrabold">A quick check on your image</div>
+                        {selectedPlacements.filter((p) => artwork[p] && artChecks[p]?.warnings?.length).map((p) => (
+                          <div key={p}>
+                            {selectedPlacements.length > 1 && <strong>{placementById[p]?.label || p}: </strong>}
+                            {artChecks[p].warnings.map((w) => w.text).join(" ")}
+                          </div>
+                        ))}
+                        <div className="text-xs text-[#4b5563]">You can still order - we'll send you a free proof first, and you can send a better file any time before you approve it.</div>
+                      </div>
+                    )}
+                    <div className="mt-3" data-testid="print-sizes">
+                      <span className="text-xs font-nunito font-extrabold">Exact print size (optional)</span>
+                      <span className="text-xs text-[#4b5563]"> - leave blank and we'll size it to suit the garment</span>
+                      <div className="mt-1 space-y-1.5">
+                        {selectedPlacements.map((p) => (
+                          <div key={p} className="flex items-center gap-2 text-sm flex-wrap">
+                            <span className="min-w-[110px] font-bold text-xs">{placementById[p]?.label || p}</span>
+                            <input inputMode="decimal" value={printSizes[p]?.w || ""} onChange={(e) => setPrintSizes((prev) => ({ ...prev, [p]: { ...(prev[p] || {}), w: e.target.value.slice(0, 5) } }))}
+                              placeholder="width" className="w-20 border-2 border-[#dcfce7] focus:border-[#7bc67e] rounded-lg px-2 py-1 outline-none" data-testid={`print-size-w-${p}`} />
+                            <span className="text-xs text-[#4b5563]">cm wide</span>
+                            <input inputMode="decimal" value={printSizes[p]?.h || ""} onChange={(e) => setPrintSizes((prev) => ({ ...prev, [p]: { ...(prev[p] || {}), h: e.target.value.slice(0, 5) } }))}
+                              placeholder="height" className="w-20 border-2 border-[#dcfce7] focus:border-[#7bc67e] rounded-lg px-2 py-1 outline-none" data-testid={`print-size-h-${p}`} />
+                            <span className="text-xs text-[#4b5563]">cm high</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
                     <label className="block mt-3">
                       <span className="text-xs font-nunito font-extrabold">Print notes (optional)</span>
                       <textarea value={printNotes} onChange={(e) => setPrintNotes(e.target.value)} maxLength={600} rows={2} data-testid="print-notes"

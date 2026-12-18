@@ -9,6 +9,7 @@ import { fetchDesignerProducts, fetchProductBulkTiers, createCheckout, saveDesig
 import usePageCopy from "../hooks/usePageCopy";
 import { useCustomerAuth, useAccountDiscount, discounted } from "../context/CustomerAuthContext";
 import { toast } from "sonner";
+import { checkArtwork, summariseChecks } from "../lib/artQuality";
 import { Upload, Type, Trash2, Plus, Minus, RotateCw, ShoppingCart, Loader2, Wand2, Sparkles, ArrowUp, ArrowDown, Copy, Pencil, Image as ImageIcon, Layers, Tag, Info, Lock, Eye } from "lucide-react";
 import usePageTitle from "../hooks/usePageTitle";
 import JsonLd, { productLd } from "../components/bold/JsonLd";
@@ -58,7 +59,9 @@ export default function DesignYourOwn() {
   });
   const [sizeQtys, setSizeQtys] = useState({});
   const [view, setView] = useState("front");                 // "front" | "back" | "neck"
-  const [printNotes, setPrintNotes] = useState("");          // sizes / placement the customer wants
+  const [printNotes, setPrintNotes] = useState("");
+  const [exactSize, setExactSize] = useState({ w: "", h: "" });   // optional exact print size in cm
+  const [artIssues, setArtIssues] = useState([]);                 // image check results for the order          // sizes / placement the customer wants
   const [previewMode, setPreviewMode] = useState(false);     // true = zoomed-out clean preview, no green box
   const [selectedColour, setSelectedColour] = useState(null); // colour name, or null for the product's default
   const [aiUsage, setAiUsage] = useState(null); // {used, limit, remaining} once we know the customer's logged in
@@ -217,6 +220,12 @@ export default function DesignYourOwn() {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
+      // Warn about small / cut-off / boxed images (doesn't block the customer)
+      checkArtwork(reader.result, { large: true }).then((r) => {
+        r.warnings.forEach((w) => toast.warning(w.text, { duration: 12000 }));
+        const line = summariseChecks(file.name.slice(0, 40), r);
+        if (line) setArtIssues((prev) => [...prev, line].slice(-6));
+      }).catch(() => {});
       const img = new Image();
       img.onload = () => {
         const id = `img-${Date.now()}`;
@@ -466,6 +475,8 @@ export default function DesignYourOwn() {
     return c.toDataURL("image/png");
   };
 
+  const cm = (v) => { const n = parseFloat(String(v || "").replace(",", ".")); return n > 0 && n < 200 ? `${Math.round(n * 10) / 10}cm` : ""; };
+  const exactSizeText = [cm(exactSize.w) && `${cm(exactSize.w)} wide`, cm(exactSize.h) && `${cm(exactSize.h)} high`].filter(Boolean).join(" x ");
   const checkout = async () => {
     if (!product) { toast.error("Pick a product"); return; }
     if (totalQty < 1) { toast.error("Pick at least one size & quantity"); return; }
@@ -550,6 +561,8 @@ export default function DesignYourOwn() {
           neck_label: neckEnabled ? "yes" : "no",
           ...originalLinks,
           ...(printNotes.trim() ? { notes: printNotes.trim() } : {}),
+          ...(exactSizeText ? { print_sizes: `Design: ${exactSizeText}` } : {}),
+          ...(artIssues.length ? { art_check: artIssues.join(" | ") } : {}),
         },
       });
       window.location.href = url;
@@ -942,6 +955,16 @@ export default function DesignYourOwn() {
                   ))}
                 </div>
               )}
+              <div className="mt-3" data-testid="designer-exact-size">
+                <span className="text-xs font-extrabold text-[#1a1a1a]">Exact print size (optional)</span>
+                <div className="mt-1 flex items-center gap-1.5 text-xs flex-wrap">
+                  <input inputMode="decimal" value={exactSize.w} onChange={(e) => setExactSize({ ...exactSize, w: e.target.value.slice(0, 5) })} placeholder="width" className="w-16 bg-white border border-[#e5e7eb] rounded-lg px-2 py-1" data-testid="designer-size-w" />
+                  <span className="text-[#4b5563]">cm wide</span>
+                  <input inputMode="decimal" value={exactSize.h} onChange={(e) => setExactSize({ ...exactSize, h: e.target.value.slice(0, 5) })} placeholder="height" className="w-16 bg-white border border-[#e5e7eb] rounded-lg px-2 py-1" data-testid="designer-size-h" />
+                  <span className="text-[#4b5563]">cm high</span>
+                </div>
+                <div className="text-[10px] text-[#4b5563] mt-1">Leave blank and we'll print it the size it looks on screen.</div>
+              </div>
               <label className="block mt-3">
                 <span className="text-xs font-extrabold text-[#1a1a1a]">Print notes (optional)</span>
                 <textarea value={printNotes} onChange={(e) => setPrintNotes(e.target.value)} rows={2} maxLength={500}

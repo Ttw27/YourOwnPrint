@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import DeliveryRegionPicker from "./DeliveryRegionPicker";
 import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
+import { checkArtwork } from "../../lib/artQuality";
 import { createCheckout, submitQuoteRequest, fetchTeamKitBrands, fetchTeamKitAddons, fetchKitDetails, uploadOrderArtwork, ARTWORK_ACCEPT, readArtworkFile, isPreviewableArt } from "../../lib/api";
 import { WhatsAppInline } from "./WhatsAppFAB";
 import { Upload, Plus, Trash2, Loader2, ShoppingCart, Send, Info, Camera, Sparkles, Check, X, FileText } from "lucide-react";
@@ -33,11 +34,15 @@ export function readPrintFile(file, max = 1000) {
   if (file.size > 15 * 1024 * 1024) return Promise.reject(new Error("That file is over 15MB - please send a smaller one (or email it to us)"));
   return readArtworkFile(file).then((url) => {
     if (!/^data:image\/(png|jpe?g|webp|gif|bmp)/i.test(url)) return url;
+    // Warn the customer about small / cut-off / boxed images (doesn't block them)
+    checkArtwork(url, { large: max >= 1000 }).then((r) => r.warnings.forEach((w) => toast.warning(w.text, { duration: 12000 }))).catch(() => {});
+    // Keep the customer's original file (best print quality) - only very big files are made smaller.
+    if (file.size <= 12 * 1024 * 1024) return url;
     return new Promise((resolve) => {
       const img = new Image();
       img.onload = () => {
         try {
-          const sc = Math.min(1, max / Math.max(img.width, img.height));
+          const sc = Math.min(1, 3000 / Math.max(img.width, img.height));
           const c = document.createElement("canvas"); c.width = Math.round(img.width * sc); c.height = Math.round(img.height * sc);
           c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
           resolve(c.toDataURL("image/png"));

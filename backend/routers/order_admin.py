@@ -332,6 +332,7 @@ class ProofIn(BaseModel):
     subject: str
     message: str
     label: Optional[str] = None   # e.g. "Gildan hoodie - Black"
+    line: Optional[int] = None    # order line it's for - its draft proof is cleared once sent
 
 
 @api_router.post("/admin/orders/{sid}/send-proof", dependencies=[Depends(require_admin)])
@@ -370,7 +371,44 @@ async def send_proof(sid: str, payload: ProofIn):
         "$push": {"proofs": proof},
         "$set": {"fulfilment": "proof_sent", "fulfilment_at.proof_sent": _now(), "proof_status": "sent"}})
     await db.proof_links.insert_one({"token": token, "session_id": sid, "path": path, "at": _now()})
+    if payload.line is not None:
+        await _clear_draft(sid, payload.line)
     return {"ok": True, "to": to}
+
+
+# Draft proofs: made automatically (Admin > Orders > "Make draft proofs") or saved
+# from the Proof maker, then checked / moved and sent by the shop. Stored on the
+# order as proof_drafts {"<line>": {...}} - artwork is kept as /api/... links, never
+# data URLs, so drafts stay small.
+class DraftIn(BaseModel):
+    line: int
+    draft: Dict
+
+
+async def _clear_draft(sid: str, line: int):
+    await db.payment_transactions.update_one({"session_id": sid}, {"$unset": {f"proof_drafts.{int(line)}": ""}})
+    o = await db.payment_transactions.find_one({"session_id": sid}, {"proof_drafts": 1})
+    if o is not None and not (o.get("proof_drafts") or {}):
+        await db.payment_transactions.update_one({"session_id": sid}, {"$unset": {"proof_drafts": ""}})
+
+
+@api_router.post("/admin/orders/{sid}/proof-draft", dependencies=[Depends(require_admin)])
+async def save_proof_draft(sid: str, payload: DraftIn):
+    import json as _json
+    d = dict(payload.draft or {})
+    if len(_json.dumps(d)) > 60_000 or "data:" in _json.dumps(d):
+        raise HTTPException(400, "Draft too big - images must be uploaded first")
+    d["saved_at"] = _now()
+    res = await db.payment_transactions.update_one({"session_id": sid}, {"$set": {f"proof_drafts.{int(payload.line)}": d}})
+    if not res.matched_count:
+        raise HTTPException(404, "Order not found")
+    return {"ok": True}
+
+
+@api_router.delete("/admin/orders/{sid}/proof-draft/{line}", dependencies=[Depends(require_admin)])
+async def delete_proof_draft(sid: str, line: int):
+    await _clear_draft(sid, line)
+    return {"ok": True}
 
 
 async def _proof(token: str) -> Dict:

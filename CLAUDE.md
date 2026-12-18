@@ -447,6 +447,17 @@ frontend/src/
   Ask for changes FORM buttons - POST only, so email link-scanners can't approve). Order gets `proofs` [{token,status,
   changes}], `proof_status` (sent/approved/changes), fulfilment proof_sent; shop is emailed on approve/changes.
   Message ticks: "sorry for the delay (technical problem)" + "ask for a better image"; same templates in Email customer.
+  Draft proofs (Dec 2026): Admin > Orders "Make draft proofs" (ticked or all shown, skips orders with a proof sent/drafted)
+  places each line's images (lib/proofs.js autoPlace, same as the Proof maker) and saves `proof_drafts` {"<line>": {product_id,
+  colour, items [{url,x,y,w}], details, mail, sendOpts, issues}} via POST /admin/orders/{sid}/proof-draft (links only, no data
+  URLs). NOTHING is emailed. Tab "Proofs to check" (status=drafts). Proof maker opens a draft, "Save as draft", send clears it
+  (`line`), "Next proof to check".
+- **Image checks** (`lib/artQuality.js` checkArtwork): very small (<500px), small for a big print (<1100px), cut off (see-through
+  image touching an edge), solid background (prints as a box). Customers see them on upload (PDP box, toasts in kit builders +
+  designer; never blocks), saved on the order as design_meta `art_check`; the Proof maker / drafts tick the matching email lines.
+  Uploads keep the ORIGINAL file up to 12MB (they used to be shrunk to 1000px / 800px = blurry big prints); bigger -> 3000px.
+- **Exact print size**: PDP "Exact print size (optional)" cm wide/high per position, designer one size -> design_meta
+  `print_sizes` ("Full front: 25cm wide | ..."), shown on orders, fills the proof's size line.
 
 ## 6. Known gotchas / debugging lessons (all learned the hard way)
 

@@ -1623,7 +1623,8 @@ _DM_OWN_ROWS = {"pack_sizes_text", "pack_sizes", "garment_name", "design_image",
 _DM_LABELS = {"notes": "Customer notes", "art_pending": "Artwork", "team_name": "Team", "set": "Kit", "roster": "Players",
               "kit_socks": "Socks", "kit_names": "Names & numbers", "kit_type": "Kit", "front_text": "Front wording",
               "back_text": "Back wording", "print_colour": "Name & number colour", "names": "Names", "staff": "Staff",
-              "event_date": "Event date", "front_sponsor": "Front sponsor", "names_numbers": "Names & numbers"}
+              "event_date": "Event date", "front_sponsor": "Front sponsor", "names_numbers": "Names & numbers",
+              "print_sizes": "Exact print size", "art_check": "Image check"}
 
 
 def _dm_extra(dm: Dict) -> List[Tuple[str, Any]]:
@@ -5875,6 +5876,8 @@ async def admin_list_orders(status: str = "all", limit: int = 200):
     all 4 checkout flows (single product, cart, leavers, workforce)."""
     if status == "todo":   # paid, not sent / collected yet
         query = {"payment_status": "paid", "fulfilment": {"$nin": ["dispatched", "collected"]}}
+    elif status == "drafts":   # draft proofs waiting to be checked and sent
+        query = {"payment_status": "paid", "proof_drafts": {"$exists": True}}
     else:
         query = {} if status == "all" else {"payment_status": status}
     cursor = db.payment_transactions.find(query).sort("created_at", -1).limit(min(limit, 500))
