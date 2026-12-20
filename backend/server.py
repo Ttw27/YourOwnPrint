@@ -1903,7 +1903,7 @@ async def _maybe_send_order_emails(doc: dict, status_resp, shop_only: bool = Fal
                 <p style="margin-top:16px">- The Your Own Print team</p>
                 """,
             )
-            cres = await _send_email(to=[customer_email], subject=f"Your Your Own Print order {order_ref} is confirmed", html=body_cust)
+            cres = await _send_email(to=[customer_email], subject=f"Your order {order_ref} is confirmed - Your Own Print", html=body_cust)
             await db.payment_transactions.update_one({"session_id": doc["session_id"]}, {"$set": {
                 "customer_email_sent": bool((cres or {}).get("ok"))}})
     except Exception as e:
