@@ -35,6 +35,7 @@ export default function AdminOrders() {
   const [picked, setPicked] = useState([]);
   const [busy, setBusy] = useState("");
   const [draftSorry, setDraftSorry] = useState(true);
+  const [bulkMail, setBulkMail] = useState(null);   // {subject, message} while the bulk email box is open
 
   const load = async (s) => {
     setLoading(true);
@@ -106,6 +107,28 @@ export default function AdminOrders() {
       }
       toast.success(`${made} draft proof${made === 1 ? "" : "s"} made${noArt ? ` - ${noArt} item${noArt === 1 ? "" : "s"} had no image to use (make those by hand)` : ""}. Nothing has been emailed yet.`);
     } finally { setBusy(""); }
+  };
+
+  // One email to every ticked order. [name] and [ref] are filled in per customer.
+  const fill = (t, o) => t.replace(/\[name\]/g, firstName(o)).replace(/\[ref\]/g, refOf(o)).replace(/^Hi ,/m, "Hi,");
+  const doBulkEmail = async () => {
+    const pool = orders.filter((o) => picked.includes(o.session_id) && custEmail(o));
+    if (!pool.length) return toast.error("Tick the orders first");
+    if (!window.confirm(`Send this email to ${pool.length} customer${pool.length === 1 ? "" : "s"}?\n\n${pool.map((o) => `${refOf(o)}  ${custEmail(o)}`).join("\n")}`)) return;
+    let ok = 0; const failed = [];
+    for (const [n, o] of pool.entries()) {
+      setBusy(`mail:${n + 1}/${pool.length}`);
+      const subject = fill(bulkMail.subject, o);
+      try {
+        await adminEmailOrderCustomer(o.session_id, subject, fill(bulkMail.message, o));
+        ok++;
+        patch(o.session_id, { emails_sent: [...(o.emails_sent || []), { at: new Date().toISOString(), subject, kind: "message", ok: true }] });
+      } catch (e) { failed.push(`${refOf(o)}: ${e?.response?.data?.detail || "didn't send"}`); }
+    }
+    setBusy("");
+    if (failed.length) toast.error(`${ok} sent, ${failed.length} didn't: ${failed.join("; ")}`, { duration: 15000 });
+    else toast.success(`${ok} email${ok === 1 ? "" : "s"} sent - replies come back to your inbox`);
+    setBulkMail(null); setPicked([]);
   };
 
   const doPrint = async (kind) => {
@@ -188,11 +211,21 @@ export default function AdminOrders() {
             <button onClick={doDrafts} disabled={!!busy} className="bg-emerald-600 text-white font-bold rounded-lg px-3 py-1.5" data-testid="make-drafts"
               title="Puts each customer's image on their garment as a draft proof for you to check. Nothing is emailed.">{busy.startsWith("drafts") ? `Making drafts ${busy.split(":")[1] || ""}...` : `Make draft proofs${picked.length ? "" : " (all)"}`}</button>
             <label className="flex items-center gap-1 text-xs text-zinc-400"><input type="checkbox" checked={draftSorry} onChange={(e) => setDraftSorry(e.target.checked)} data-testid="drafts-sorry" /> say sorry for the delay</label>
+            <button onClick={() => setBulkMail(bulkMail ? null : { subject: APOLOGY_SUBJECT("[ref]"), message: APOLOGY_BODY("[name]") })} disabled={!!busy}
+              className="bg-rose-600 text-white font-bold rounded-lg px-3 py-1.5" data-testid="bulk-email">{busy.startsWith("mail") ? `Sending ${busy.split(":")[1]}...` : "Email ticked customers"}</button>
             <button onClick={doCsv} disabled={!!busy} className="bg-sky-600 text-white font-bold rounded-lg px-3 py-1.5" data-testid="shipping-csv">{busy === "csv" ? "..." : "Parcel2Go file (CSV)"}</button>
             <span className="text-zinc-500 ml-1">Mark as:</span>
             {STAGES.filter((x) => x.key !== "new").map((x) => (
               <button key={x.key} onClick={() => doBulkStage(x.key)} disabled={!!busy} className={`rounded-lg px-2.5 py-1.5 font-bold text-xs ${x.cls}`}>{x.label}</button>
             ))}
+            {bulkMail && (
+              <div className="w-full mt-2 space-y-1.5" data-testid="bulk-email-box">
+                <div className="text-zinc-400 text-xs">Goes to each ticked order separately ({picked.length} ticked). <strong>[name]</strong> = their first name, <strong>[ref]</strong> = their order number. Replies come back to your inbox.</div>
+                <input value={bulkMail.subject} onChange={(e) => setBulkMail({ ...bulkMail, subject: e.target.value })} className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-1.5" data-testid="bulk-email-subject" />
+                <textarea value={bulkMail.message} onChange={(e) => setBulkMail({ ...bulkMail, message: e.target.value })} rows={11} className="w-full bg-zinc-900 border border-zinc-700 rounded-lg px-3 py-2" data-testid="bulk-email-msg" />
+                <button onClick={doBulkEmail} disabled={!!busy || !picked.length || !bulkMail.message.trim()} className="bg-rose-600 text-white font-bold rounded-lg px-3 py-1.5" data-testid="bulk-email-send">Send to {picked.length} customer{picked.length === 1 ? "" : "s"}</button>
+              </div>
+            )}
           </div>
         )}
 
@@ -243,7 +276,10 @@ export default function AdminOrders() {
 
 const firstName = (o) => (((o.delivery && o.delivery.name) || "").trim().split(" ")[0]) || "";
 const SIGN = "\n\nThanks,\nTim\nYour Own Print";
+const APOLOGY_SUBJECT = (ref) => `Your order ${ref} – an apology`;
+const APOLOGY_BODY = (n) => `Hi${n ? " " + n : ""},\n\nI'm very sorry for the delay with your order. We had a serious problem with our new website, and order details weren't reaching us. It's now fixed.\n\nYou're very welcome to a full refund. Just reply and I'll do it the same day.\n\nIf you'd still like your order, I'll send your proof straight away. Once you've approved it, we'll print it as a priority, refund your postage and take 10% off your order.\n\nKind regards,\nTim\nYour Own Print`;
 const TEMPLATES = {
+  apology: { label: "Apology + refund offer", subject: APOLOGY_SUBJECT, body: (n) => APOLOGY_BODY(n) },
   sorry: { label: "Sorry for the delay", subject: (ref) => `Your order ${ref} - sorry for the delay`,
     body: (n, ref) => `Hi${n ? " " + n : ""},\n\nI'm sorry for the delay with your order (${ref}). We had a technical problem with our order system, which is now fixed, and your order is being worked on now. We'll send you a proof to approve shortly.\n\nThank you for your patience.${SIGN}` },
   art: { label: "Need a better image", subject: (ref) => `Your order ${ref} - could you send a clearer image?`,
