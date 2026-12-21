@@ -5905,6 +5905,9 @@ async def admin_email_health():
         problems.append("SENDER_EMAIL isn't set on Railway, so emails come from Resend's test address and only "
                         "reach the Resend account owner. Set SENDER_EMAIL to e.g. Your Own Print <orders@yourownprint.co.uk> "
                         "(the domain must be verified in Resend > Domains).")
+    if contact and not _is_email(contact):
+        problems.append(f"Contact / Reply-to Email in Admin > Integrations is \"{contact}\", which isn't an email address. "
+                        "Shop emails go to info@yourownprint.co.uk until you change it.")
     last_err_newer = h.get("last_error_at") and h.get("last_error_at") > (h.get("last_ok_at") or "")
     if last_err_newer:
         problems.append(f"The last email failed: {h.get('last_error')}")
@@ -7949,6 +7952,8 @@ async def update_integrations(payload: Dict):
     for k, v in values.items():
         if k not in INTEGRATION_KEYS:
             raise HTTPException(400, f"unknown integration key: {k}")
+        if k == "contact_email" and v and not _is_email(str(v)):
+            raise HTTPException(400, "Contact / Reply-to Email must be an email address, e.g. info@yourownprint.co.uk")
         if v == "" or v is None:
             saved.pop(k, None)
         else:
@@ -10271,6 +10276,7 @@ async def _start_followups():
 # into their own router in a follow-up.
 from services.email import send_email as _send_email
 from services.email import shop_notification_recipient as _shop_notification_recipient
+from services.email import is_email as _is_email
 from services.email import email_wrap as _email_wrap
 
 

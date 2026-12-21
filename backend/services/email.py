@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from typing import Dict, List, Optional
 
 import resend
@@ -18,6 +19,10 @@ from datetime import datetime, timezone
 from deps import _get_integration_value, db
 
 SHOP_FALLBACK_EMAIL = "info@yourownprint.co.uk"
+
+
+def is_email(v: Optional[str]) -> bool:
+    return bool(re.fullmatch(r"[^@\s<>,;]+@[^@\s<>,;]+\.[^@\s<>,;]+", (v or "").strip()))
 
 
 async def _record(res: Dict, to: List[str], subject: str) -> None:
@@ -59,8 +64,11 @@ async def send_email(*, to: List[str], subject: str, html: str,
 
 async def shop_notification_recipient() -> Optional[str]:
     """The `contact_email` set in /admin/integrations - where orders + enquiries land
-    (info@ if it was never set, so the shop still hears about orders)."""
-    return (await _get_integration_value("contact_email")) or SHOP_FALLBACK_EMAIL
+    (info@ if it was never set, so the shop still hears about orders).
+    Anything that isn't an email address is ignored: a phone number was once saved
+    there and every shop email (and every email with a reply-to) failed for weeks."""
+    v = await _get_integration_value("contact_email")
+    return v if is_email(v) else SHOP_FALLBACK_EMAIL
 
 
 def email_wrap(title: str, body_html: str) -> str:
