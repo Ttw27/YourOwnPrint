@@ -258,8 +258,8 @@ export async function fetchProofProduct(pid) {
   const { data } = await api.get(`/admin/proof/product/${encodeURIComponent(pid)}`);
   return data;
 }
-export async function fetchProofPhoto(pid, colour = "") {
-  const { data } = await api.get(`/admin/proof/photo/${encodeURIComponent(pid)}`, { params: { colour }, responseType: "blob" });
+export async function fetchProofPhoto(pid, colour = "", side = "front") {
+  const { data } = await api.get(`/admin/proof/photo/${encodeURIComponent(pid)}`, { params: { colour, side }, responseType: "blob" });
   return data;
 }
 

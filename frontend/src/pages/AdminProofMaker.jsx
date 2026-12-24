@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Search, Loader2, ImagePlus, Trash2, Download, Crosshair, X, Send } from "lucide-react";
 import { fetchAllProductsAdmin, fetchProofProduct, fetchProofPhoto, adminGetOrder, adminSendProof, fetchOrderFileDataUrl, adminSaveProofDraft, adminListOrders, uploadArtwork } from "../lib/api";
-import { positionLabel, proofMessage, orderLines, lineArtFiles, autoPlace, isSmallPosition, customerFirstName, wantedSize, sideOf, askedWidthCm, isHooded, backViewSrc, proofNotes, DEFAULT_PRINT_AREA } from "../lib/proofs";
+import { positionLabel, proofMessage, orderLines, lineArtFiles, autoPlace, isSmallPosition, customerFirstName, wantedSize, sideOf, askedWidthCm, isHooded, backViewSrc, proofNotes, usualWidthCm, typicalWidthCm, bodyWidthPct, DEFAULT_PRINT_AREA } from "../lib/proofs";
 import { checkArtwork, isLargePosition } from "../lib/artQuality";
 
 /**
@@ -88,6 +88,10 @@ export default function AdminProofMaker() {
   const [colour, setColour] = useState("");
   const [photoUrl, setPhotoUrl] = useState("");   // blob: URL of the garment photo
   const [photoLoading, setPhotoLoading] = useState(false);
+  const [backUrl, setBackUrl] = useState("");     // blob: URL of the supplier's back photo ("" = none, use the drawing)
+  const [size, setSize] = useState("");           // garment size the proof is drawn for
+  const [garmentCm, setGarmentCm] = useState(53); // that size's width, armpit to armpit
+  const [bodyPct, setBodyPct] = useState({ front: 53, back: 53 });  // body width in the photos, % of the stage
 
   // Artwork + proof details
   const [items, setItems] = useState([]);         // {id, src, name, x, y, w, aspect}
@@ -149,10 +153,49 @@ export default function AdminProofMaker() {
     return () => { alive = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
   }, [product, colour]);
 
+  // The supplier's photo of the back, in the same colour (not every garment has one)
+  useEffect(() => {
+    setBackUrl("");
+    if (!product || !colour) return;
+    let alive = true;
+    let objectUrl = "";
+    fetchProofPhoto(product.id, colour, "back")
+      .then((blob) => { objectUrl = URL.createObjectURL(blob); if (alive) setBackUrl(objectUrl); })
+      .catch(() => {});
+    return () => { alive = false; if (objectUrl) URL.revokeObjectURL(objectUrl); };
+  }, [product, colour]);
+
+  // Real-life scale: 1cm of print = this many % of the stage
+  const pctPerCm = (sd) => (bodyPct[sd] || 53) / (garmentCm || 53);
+  const itemCm = (it) => it.w / pctPerCm(it.side);
+  const cmText = (it) => { const w = itemCm(it); const r = (n) => Math.round(n * 10) / 10; return `${r(w)} x ${r(w / it.aspect)}cm`; };
+  // Resize about the top centre, so a print stays where it is on the garment
+  const atWidth = (it, w) => ({ ...it, w, x: it.x + (it.w - w) / 2 });
+  const setCm = (it, cm) => { if (cm > 0) updateItem(it.id, { ...atWidth(it, cm * pctPerCm(it.side)), autoCm: 0 }); };
+  const changeGarment = (cm) => {
+    const v = Number(cm);
+    if (v >= 15 && v <= 120) setItems((prev) => prev.map((it) => atWidth(it, (it.w * garmentCm) / v)));
+    setGarmentCm(v >= 15 && v <= 120 ? v : garmentCm);
+  };
+  const sizeWidth = (prod, sz) => ((prod && prod.size_widths) || {})[sz] || typicalWidthCm(sz);
+  const measured = (sd, src) => {
+    loadImage(src).then((img) => {
+      const pct = bodyWidthPct(img);
+      setBodyPct((prev) => {
+        // keep every print the same real size when the photo changes
+        if (Math.abs(prev[sd] - pct) > 0.05) setItems((its) => its.map((it) => (it.side === sd && !it.autoCm ? atWidth(it, (it.w * pct) / prev[sd]) : it)));
+        return { ...prev, [sd]: pct };
+      });
+    }).catch(() => {});
+  };
+
   const pickProduct = async (p) => {
     try {
       const full = await fetchProofProduct(p.id);
       setProduct({ ...full, thumb: p.image });
+      const sz = (full.sizes || []).includes("L") ? "L" : (full.sizes || [])[0] || "";
+      setSize(sz);
+      changeGarment(sizeWidth(full, sz));
       const firstWithPhoto = (full.colors || []).find((c) => c.has_photo);
       setColour(firstWithPhoto ? firstWithPhoto.name : (full.colors?.[0]?.name || ""));
       setQuery("");
@@ -166,7 +209,8 @@ export default function AdminProofMaker() {
   const addSrc = async (src, name, paIn, small, url, place, opts) => {
     const img = await loadImage(src);
     const aspect = (img.naturalWidth && img.naturalHeight) ? img.naturalWidth / img.naturalHeight : 1;
-    const item = { id: nextId++, src, name, aspect, url: url || "", side: (place && place.side) || (opts && opts.side) || "front", ...(place || autoPlace(paIn || product?.print_area, aspect, small, opts)) };
+    const item = { id: nextId++, src, name, aspect, url: url || "", side: (place && place.side) || (opts && opts.side) || "front",
+      autoCm: place ? 0 : (opts && opts.cm) || usualWidthCm(aspect, small), ...(place || autoPlace(paIn || product?.print_area, aspect, small, opts)) };
     setItems((prev) => [...prev, item]);
     setSelectedId(item.id);
     return img;
@@ -217,12 +261,16 @@ export default function AdminProofMaker() {
           size: wantedSize(l),
           notes: proofNotes(l, o.order_notes),
         });
-        setMail({ subject: `Your proof - order ${o.ref}`, message: proofMessage({ name: name.split(" ")[0], ref: o.ref }) });
+        setMail({ subject: `Your proof - order ${o.ref}`, message: proofMessage({ name: customerFirstName(o), ref: o.ref }) });
       }
       let full = null;
       try {
         full = await fetchProofProduct((draft && draft.product_id) || l.product_id);
         setProduct({ ...full, thumb: full.image });
+        const ordered = Object.entries(l.size_qtys || {}).filter(([, q]) => Number(q) > 0).map(([z]) => z)[0] || "";
+        const sz = (draft && draft.size) || ordered;
+        setSize(sz);
+        setGarmentCm((draft && draft.garment_cm) || sizeWidth(full, sz));
         const want = String((draft && draft.colour) || l.color || "").toLowerCase();
         const match = (full.colors || []).find((c) => c.name.toLowerCase() === want);
         const firstWithPhoto = (full.colors || []).find((c) => c.has_photo);
@@ -234,7 +282,7 @@ export default function AdminProofMaker() {
       if (draft) {
         for (const it of draft.items || []) {
           const s = it.side || sideOf(it.name);
-          const place = oldTwoSided(draft) ? null : { x: it.x, y: it.y, w: it.w, side: s };
+          const place = !draft.garment_cm ? null : { x: it.x, y: it.y, w: it.w, side: s };
           try { await addSrc(await fetchOrderFileDataUrl(it.url), it.name, pa, isSmallPosition(it.name), it.url, place, { side: s, cm: askedWidthCm(l, it.name), hood: isHooded(full && full.name) }); }
           catch { toast.error(`Couldn't load ${it.name}`); }
         }
@@ -266,6 +314,12 @@ export default function AdminProofMaker() {
     setMail((m) => ({ ...m, message: proofMessage({ name: customerFirstName(order), ref: order.ref, ...sendOpts }) }));
   }, [sendOpts]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Prints placed automatically start at their real size (the customer's, or the usual one)
+  useEffect(() => {
+    setItems((prev) => (prev.some((it) => it.autoCm && Math.abs(it.w - it.autoCm * pctPerCm(it.side)) > 0.05)
+      ? prev.map((it) => (it.autoCm ? atWidth(it, it.autoCm * pctPerCm(it.side)) : it)) : prev));
+  }, [items, bodyPct, garmentCm]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const updateItem = (id, patch) => setItems((prev) => prev.map((it) => (it.id === id ? { ...it, ...patch } : it)));
   const removeItem = (id) => { setItems((prev) => prev.filter((it) => it.id !== id)); if (selectedId === id) setSelectedId(null); };
   const selected = items.find((it) => it.id === selectedId) || null;
@@ -292,12 +346,18 @@ export default function AdminProofMaker() {
     const dx = ((e.clientX - d.startX) / rect.width) * 100;
     const dy = ((e.clientY - d.startY) / rect.height) * 100;
     if (d.mode === "move") updateItem(d.id, { x: d.orig.x + dx, y: d.orig.y + dy });
-    else updateItem(d.id, { w: Math.max(3, Math.min(150, d.orig.w + dx)) });
+    else updateItem(d.id, { w: Math.max(3, Math.min(150, d.orig.w + dx)), autoCm: 0 });
   };
   const onPointerUp = () => { dragRef.current = null; };
 
   const colourObj = (product?.colors || []).find((c) => c.name === colour);
-  const backSrc = product ? (backViewSrc(product.name, colourObj?.hex) || photoUrl) : "";
+  const backSrc = product ? (backUrl || backViewSrc(product.name, colourObj?.hex) || photoUrl) : "";
+  useEffect(() => { if (photoUrl) measured("front", photoUrl); }, [photoUrl]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (backSrc) measured("back", backSrc); }, [backSrc]); // eslint-disable-line react-hooks/exhaustive-deps
+  const printText = () => ["front", "back"].map((sd) => {
+    const l = items.filter((it) => it.side === sd).map(cmText);
+    return l.length ? `${sd === "front" ? "Front" : "Back"} ${l.join(" + ")}` : "";
+  }).filter(Boolean).join(", ");
   const hasBack = items.some((it) => it.side === "back");
   const showSide = (s) => { setSide(s); setSelectedId(null); };
 
@@ -385,12 +445,13 @@ export default function AdminProofMaker() {
         details.customer && ["For", details.customer],
         ["Product", `${product.name}${product.sku ? ` (${product.sku})` : ""}`],
         colour && ["Colour", colour],
-        ["Print", [details.position, details.size].filter(Boolean).join(" - ")],
+        size && ["Size", `Shown on size ${size}`],
+        ["Print", [details.position === "Front and back" ? "" : details.position, printText()].filter(Boolean).join(" - ")],
         details.notes && ["Notes", details.notes],
       ].filter(Boolean);
       const colX = 620, maxW = TOTAL_W - colX - 60;
-      let ly = fy + 78;
-      for (const [label, value] of lines.slice(0, 5)) {
+      let ly = fy + (lines.length > 5 ? 56 : 78);
+      for (const [label, value] of lines.slice(0, 6)) {
         ctx.font = "800 26px Nunito, Arial, sans-serif";
         ctx.fillStyle = "#1a1a1a";
         ctx.fillText(label, colX, ly);
@@ -399,7 +460,7 @@ export default function AdminProofMaker() {
         let v = String(value);
         while (v.length > 1 && ctx.measureText(v).width > maxW - 130) v = v.slice(0, -2);
         ctx.fillText(v === String(value) ? v : `${v}…`, colX + 130, ly);
-        ly += 44;
+        ly += lines.length > 5 ? 34 : 44;
       }
       ctx.font = "400 20px Nunito, Arial, sans-serif";
       ctx.fillStyle = "#6b7280";
@@ -466,7 +527,7 @@ export default function AdminProofMaker() {
         }
         saved.push({ url, name: it.name, side: it.side, x: it.x, y: it.y, w: it.w });
       }
-      await adminSaveProofDraft(order.session_id, lineNo, { product_id: product.id, colour, items: saved, details, mail, sendOpts, issues, watermark });
+      await adminSaveProofDraft(order.session_id, lineNo, { product_id: product.id, colour, items: saved, size, garment_cm: garmentCm, details, mail, sendOpts, issues, watermark });
       if (!quiet) toast.success("Draft saved - it's in Admin > Orders > Proofs to check");
       return true;
     } catch (e) {
@@ -582,6 +643,21 @@ export default function AdminProofMaker() {
             )}
 
             {product && (
+              <Card title="Garment size" hint="Sets the scale, so a 30cm print looks the right size on this garment. The width is a guide from the size chart: type the real one if you've measured it.">
+                <div className="flex items-center gap-2 text-sm font-bold">
+                  {(product.sizes || []).length > 0 && (
+                    <select value={size} onChange={(e) => { setSize(e.target.value); changeGarment(sizeWidth(product, e.target.value)); }} className={ic} data-testid="proof-garment-size">
+                      {!product.sizes.includes(size) && <option value={size}>{size || "Choose a size"}</option>}
+                      {product.sizes.map((z) => <option key={z}>{z}</option>)}
+                    </select>
+                  )}
+                  <CmBox value={garmentCm} onSet={changeGarment} testid="proof-garment-cm" label="Garment width in cm" /> <span className="whitespace-nowrap">cm wide</span>
+                </div>
+                <div className="text-[11px] text-[#4b5563] mt-1">Measured flat, armpit to armpit.</div>
+              </Card>
+            )}
+
+            {product && (
               <Card title="3. Logo or artwork" hint="PNG with a transparent background looks best. Drag it on the garment to move it, and drag the corner to resize.">
                 <input ref={fileRef} type="file" accept="image/*" multiple onChange={(e) => addFiles(e.target.files)} className="hidden" data-testid="proof-file" />
                 <button onClick={() => fileRef.current?.click()} className="w-full inline-flex items-center justify-center gap-2 border-2 border-dashed border-[#7bc67e] rounded-xl py-3 text-sm font-extrabold text-[#166534] hover:bg-[#f0fdf4]" data-testid="proof-add-image">
@@ -602,9 +678,14 @@ export default function AdminProofMaker() {
                     ))}
                     {selected && (
                       <div className="pt-1">
-                        <div className="flex items-center justify-between text-[11px] font-extrabold text-[#4b5563] mb-1"><span>Size</span><span>{Math.round(selected.w)}%</span></div>
-                        <input type="range" min="3" max="120" step="0.5" value={selected.w} onChange={(e) => updateItem(selected.id, { w: Number(e.target.value) })} className="w-full accent-[#7bc67e]" data-testid="proof-size" />
+                        <div className="text-[11px] font-extrabold text-[#4b5563] mb-1">Print size</div>
+                        <div className="flex items-center gap-2 text-sm font-bold mb-2">
+                          <CmBox value={itemCm(selected)} onSet={(v) => setCm(selected, v)} testid="proof-cm-w" label="Width in cm" /> wide x
+                          <CmBox value={itemCm(selected) / selected.aspect} onSet={(v) => setCm(selected, v * selected.aspect)} testid="proof-cm-h" label="Height in cm" /> cm high
+                        </div>
+                        <input type="range" min="3" max="120" step="0.5" value={selected.w} onChange={(e) => updateItem(selected.id, { ...atWidth(selected, Number(e.target.value)), autoCm: 0 })} className="w-full accent-[#7bc67e]" data-testid="proof-size" />
                         <button onClick={centreSelected} className="mt-2 text-xs font-extrabold text-[#166534] inline-flex items-center gap-1 hover:underline"><Crosshair size={12} /> Centre in print area</button>
+                        <button onClick={() => setCm(selected, usualWidthCm(selected.aspect, false))} className="mt-2 ml-4 text-xs font-extrabold text-[#166534] hover:underline" data-testid="proof-full-size">Full size (30cm wide, 40cm high at most)</button>
                       </div>
                     )}
                   </div>
@@ -619,7 +700,7 @@ export default function AdminProofMaker() {
                   <select value={details.position} onChange={(e) => setDetails({ ...details, position: e.target.value })} className={ic}>
                     {PRINT_POSITIONS.map((p) => <option key={p}>{p}</option>)}
                   </select>
-                  <input value={details.size} onChange={(e) => setDetails({ ...details, size: e.target.value })} placeholder="Print size, e.g. 28cm wide" className={ic} />
+                  {items.length > 0 && <div className="text-xs text-[#4b5563] bg-[#f9fafb] rounded-xl px-3 py-2" data-testid="proof-print-text">Print size on the proof: <strong>{printText()}</strong></div>}
                   <input value={details.notes} onChange={(e) => setDetails({ ...details, notes: e.target.value })} placeholder="Notes, e.g. white print, 2 colours" className={ic} />
                 </div>
               </Card>
@@ -701,6 +782,7 @@ export default function AdminProofMaker() {
                   data-testid={`proof-item-${it.id}`}
                 >
                   <img src={it.src} alt="" className="w-full h-full pointer-events-none" draggable={false} />
+                  <span className="absolute left-1/2 -translate-x-1/2 top-full mt-1 bg-[#1a1a1a]/80 text-white text-[11px] font-bold rounded px-1.5 py-0.5 whitespace-nowrap pointer-events-none z-10" data-testid="proof-cm-label">{cmText(it)}</span>
                   {it.id === selectedId && (
                     <span
                       onPointerDown={(e) => onPointerDown(e, it, "resize")}
@@ -730,11 +812,22 @@ export default function AdminProofMaker() {
                 </div>
               )}
             </div>
-            {product && <p className="text-center text-[11px] text-[#4b5563] mt-2">The downloaded proof also includes a strip along the bottom with your logo and the proof details.{hasBack ? " Front and back are shown next to each other." : ""}{side === "back" ? " The back is a drawing, as suppliers only send front photos." : ""}</p>}
+            {product && <p className="text-center text-[11px] text-[#4b5563] mt-2">The downloaded proof also includes a strip along the bottom with your logo and the proof details.{hasBack ? " Front and back are shown next to each other." : ""}{side === "back" && backSrc.startsWith("data:") ? " The back is a drawing, as the supplier has no back photo of this one." : ""}</p>}
           </div>
         </div>
       </div>
     </div>
+  );
+}
+
+// A cm number box: type freely, applied on Enter or when you click away.
+function CmBox({ value, onSet, testid, label }) {
+  const [text, setText] = useState(null);
+  const shown = text === null ? String(Math.round(value * 10) / 10) : text;
+  const apply = () => { if (text !== null) { const v = Number(text); if (v > 0) onSet(v); setText(null); } };
+  return (
+    <input value={shown} onChange={(e) => setText(e.target.value)} onBlur={apply} onKeyDown={(e) => { if (e.key === "Enter") apply(); }}
+      inputMode="decimal" aria-label={label} className="w-16 bg-white border border-[#e5e7eb] rounded-xl px-2 py-1.5 text-sm text-center focus:outline-none focus:border-[#7bc67e]" data-testid={testid} />
   );
 }
 

@@ -11,6 +11,10 @@ and colour - never a caller-supplied URL - so it can't be used as an open proxy.
 """
 from __future__ import annotations
 
+import json
+import logging
+import re
+from pathlib import Path
 from typing import Dict, Optional
 
 import httpx
@@ -49,6 +53,52 @@ def _colour_photos(p: Dict) -> Dict[str, str]:
     return out
 
 
+_BACKS: Optional[Dict] = None
+
+
+def _back_photo(p: Dict, colour: str) -> str:
+    """Photo of the BACK in this colour: one uploaded in Admin > Designer products,
+    else PenCarrie's (backend/data/pencarrie_back_photos.json, from their product
+    export: style -> {base, c: {colour: file or full URL}}). "" if there isn't one."""
+    global _BACKS
+    own = (p.get("designer_images_by_colour_back") or {}).get(colour)
+    if own:
+        return own
+    if _BACKS is None:
+        try:
+            _BACKS = json.loads((Path(__file__).resolve().parent.parent / "data" / "pencarrie_back_photos.json").read_text())
+            for k in list(_BACKS):  # SOL'S "04770" is "4770" on the site
+                if k.startswith("0") and k.lstrip("0"):
+                    _BACKS.setdefault(k.lstrip("0"), _BACKS[k])
+        except Exception as e:
+            logging.warning(f"PenCarrie back photos unavailable: {e}")
+            _BACKS = {}
+    if (p.get("source") or p.get("_source")) == "ralawise":
+        return p.get("designer_image_back") or ""
+    st = _BACKS.get(str(p.get("source_sku") or p.get("sku") or p.get("id") or "").upper()) or {}
+    fn = (st.get("c") or {}).get((colour or "").strip().lower())
+    if not fn:
+        return p.get("designer_image_back") or ""
+    return fn if fn.startswith("http") else st["base"] + fn
+
+
+def _size_widths(p: Dict) -> Dict[str, int]:
+    """Roughly how wide each size is, armpit to armpit, in cm - to show print sizes
+    in proportion on the proof. Half the chest it's made to fit, plus 5cm for
+    hoodies and sweatshirts (cut looser). Only a guide: admin can type the real one."""
+    loose = 5 if re.search(r"hood|sweat|fleece|jacket|softshell|jumper", str(p.get("name") or ""), re.I) else 0
+    out: Dict[str, int] = {}
+    for row in p.get("size_guide_table") or []:
+        if not isinstance(row, dict) or not row.get("size"):
+            continue
+        for k, v in row.items():
+            nums = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", str(v))]
+            if "chest" in str(k).lower() and "inch" in str(k).lower() and nums and 15 <= max(nums) <= 80:
+                out[str(row["size"])] = round(max(nums) * 2.54 / 2 + loose)
+                break
+    return out
+
+
 @api_router.get("/admin/proof/product/{pid}", dependencies=[Depends(require_admin)])
 async def proof_product(pid: str):
     from server import DEFAULT_PRINT_AREA
@@ -64,15 +114,17 @@ async def proof_product(pid: str):
         "brand": p.get("brand") or "",
         "sku": p.get("sku") or p.get("source_sku") or "",
         "colors": colours,
+        "sizes": [str(x) for x in (p.get("sizes") or [])],
+        "size_widths": _size_widths(p),
         "print_area": p.get("designer_print_area") or DEFAULT_PRINT_AREA,
     }
 
 
 @api_router.get("/admin/proof/photo/{pid}", dependencies=[Depends(require_admin)])
-async def proof_photo(pid: str, colour: Optional[str] = ""):
+async def proof_photo(pid: str, colour: Optional[str] = "", side: str = "front"):
     """The garment photo for a product (and colour, if it has one), as image bytes."""
     p = _get_product(pid)
-    url = (_colour_photos(p).get(colour) if colour else None) or p.get("designer_image") or p.get("image") or ""
+    url = _back_photo(p, colour or "") if side == "back" else (_colour_photos(p).get(colour) if colour else None) or p.get("designer_image") or p.get("image") or ""
     if not url.startswith(("http://", "https://")):
         raise HTTPException(404, "This product has no photo to use")
     try:

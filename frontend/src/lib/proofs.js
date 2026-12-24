@@ -25,7 +25,7 @@ export function isSmallPosition(text) {
 /** Every line of an order (basket orders have items, single checkouts don't). */
 export function orderLines(o) {
   if (o.items && o.items.length) return o.items;
-  return [{ product_id: o.product_id, product_name: o.product_name, color: o.color, placements: o.placements, design_meta: o.design_meta }];
+  return [{ product_id: o.product_id, product_name: o.product_name, color: o.color, size_qtys: o.size_qtys, placements: o.placements, design_meta: o.design_meta }];
 }
 
 /** The customer's image files on a line: [{key, url, name}] (PDF/AI/EPS left out, listed in `other`). */
@@ -61,11 +61,53 @@ export function askedWidthCm(line, name) {
  */
 export function autoPlace(pa, aspect, small, { side = "front", cm = 0, hood = false } = {}) {
   const area = pa || DEFAULT_PRINT_AREA;
-  const w = cm ? Math.max(3, Math.min(60, cm)) : area.w * (small ? 0.3 : 0.5);
+  const w = cm ? Math.max(3, Math.min(60, cm)) : area.w * (small ? 0.18 : 0.54);
   const h = (w * STAGE_ASPECT) / aspect;
+  if (side === "back" && small) return { w, x: 50 - w / 2, y: hood ? 29 : area.y - 2 };
   if (side === "back") return { w, x: 50 - w / 2, y: hood ? 31 : area.y + 2 };
   if (small) return { w, x: area.x + area.w * 0.55, y: area.y + area.h * 0.08 };
   return { w, x: area.x + (area.w - w) / 2, y: area.y + Math.max(0, Math.min((area.h - h) / 3, area.h * 0.2)) };
+}
+
+/** Usual width when the customer gave no size: about 10cm for a chest logo, 30cm for a full front or
+ * back - narrower for tall designs, so they're never over 40cm high. */
+export function usualWidthCm(aspect, small) {
+  return small ? Math.min(10, 10 * aspect) : Math.min(30, 40 * aspect);
+}
+
+/** A typical garment width (cm, armpit to armpit) for when the size chart has no chest size. */
+export function typicalWidthCm(size) {
+  const t = { XS: 46, S: 48, M: 53, L: 58, XL: 63, XXL: 68, "2XL": 68, "3XL": 73, "4XL": 78, "5XL": 83 };
+  return t[String(size || "").toUpperCase().trim()] || 53;
+}
+
+/**
+ * How wide the garment's body is in its photo, as a % of the 4:5 stage: the widest
+ * gap-free run through the middle, below the sleeves. Falls back to 53% when it
+ * can't tell (white garment on white, or arms touching the body).
+ */
+export function bodyWidthPct(img) {
+  const W = 300, H = Math.round((W * img.naturalHeight) / img.naturalWidth);
+  const c = document.createElement("canvas");
+  c.width = W; c.height = H;
+  const ctx = c.getContext("2d");
+  ctx.fillStyle = "#fff"; ctx.fillRect(0, 0, W, H);
+  let px;
+  try { ctx.drawImage(img, 0, 0, W, H); px = ctx.getImageData(0, 0, W, H).data; } catch { return 53; }
+  const ink = (x, y) => { const i = (y * W + x) * 4; return Math.min(px[i], px[i + 1], px[i + 2]) < 242; };
+  const widths = [];
+  for (let f = 0.62; f <= 0.86; f += 0.03) {
+    const y = Math.round(H * f), mid = Math.round(W / 2);
+    if (!ink(mid, y)) continue;
+    let a = mid, b = mid;
+    while (a > 0 && ink(a - 1, y)) a--;
+    while (b < W - 1 && ink(b + 1, y)) b++;
+    widths.push(b - a);
+  }
+  if (!widths.length) return 53;
+  const shown = Math.min(1, (img.naturalWidth / img.naturalHeight) / STAGE_ASPECT);   // photo width on the stage
+  const pct = (Math.min(...widths) / W) * 100 * shown;
+  return pct >= 30 && pct <= 78 ? pct : 53;
 }
 
 export const isHooded = (name) => /hood/i.test(String(name || ""));
@@ -108,7 +150,8 @@ export function proofNotes(line, orderNotes) {
 }
 
 export function customerFirstName(o) {
-  return (((o.delivery && o.delivery.name) || "").trim().split(" ")[0]) || "";
+  const n = (((o.delivery && o.delivery.name) || "").trim().split(" ")[0]) || "";
+  return n.charAt(0).toUpperCase() + n.slice(1);
 }
 
 /** The size(s) the customer asked for, for the proof's "Print" line. */
