@@ -452,6 +452,9 @@ frontend/src/
   colour, items [{url,x,y,w}], details, mail, sendOpts, issues}} via POST /admin/orders/{sid}/proof-draft (links only, no data
   URLs). NOTHING is emailed. Tab "Proofs to check" (status=drafts). Proof maker opens a draft, "Save as draft", send clears it
   (`line`), "Next proof to check".
+  Front + back proofs (Dec 2026): each proof image has `side` (front/back, from its position name, `sideOf`); Front / Back buttons
+  above the preview, exported side by side. Suppliers only send front photos, so the back is an SVG drawing in the garment's colour
+  (`backViewSrc` in lib/proofs.js). Images start at the customer's asked width (`askedWidthCm`, 1cm = ~1% of the stage).
 - **Image checks** (`lib/artQuality.js` checkArtwork): very small (<500px), small for a big print (<1100px), cut off (see-through
   image touching an edge), solid background (prints as a box). Customers see them on upload (PDP box, toasts in kit builders +
   designer; never blocks), saved on the order as design_meta `art_check`; the Proof maker / drafts tick the matching email lines.

@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Search, Loader2, ImagePlus, Trash2, Download, Crosshair, X, Send } from "lucide-react";
 import { fetchAllProductsAdmin, fetchProofProduct, fetchProofPhoto, adminGetOrder, adminSendProof, fetchOrderFileDataUrl, adminSaveProofDraft, adminListOrders, uploadArtwork } from "../lib/api";
-import { positionLabel, proofMessage, orderLines, lineArtFiles, autoPlace, isSmallPosition, customerFirstName, wantedSize, DEFAULT_PRINT_AREA } from "../lib/proofs";
+import { positionLabel, proofMessage, orderLines, lineArtFiles, autoPlace, isSmallPosition, customerFirstName, wantedSize, sideOf, askedWidthCm, isHooded, backViewSrc, proofNotes, DEFAULT_PRINT_AREA } from "../lib/proofs";
 import { checkArtwork, isLargePosition } from "../lib/artQuality";
 
 /**
@@ -22,7 +22,7 @@ const EXPORT_H = EXPORT_W / STAGE_ASPECT;
 const FOOTER_H = 300;                 // info strip under the garment in the export
 const STAGE_BG = "#f6f7f6";
 const WATERMARK_OPACITY = 0.3;
-const PRINT_POSITIONS = ["Front - centre", "Front - left chest", "Front - right chest", "Back - centre", "Back - neck", "Left sleeve", "Right sleeve"];
+const PRINT_POSITIONS = ["Front - centre", "Front and back", "Front - left chest", "Front - right chest", "Back - centre", "Back - neck", "Left sleeve", "Right sleeve"];
 
 let nextId = 1;
 
@@ -68,6 +68,10 @@ function makeWatermarkMark(logo) {
   return c;
 }
 
+// Drafts made before proofs had a back view: front and back prints were laid on top
+// of each other, so those are placed again.
+const oldTwoSided = (draft) => (draft.items || []).some((it) => !it.side && sideOf(it.name) === "back");
+
 // Size + position of an "object-contain" image inside a box.
 function containRect(imgW, imgH, boxW, boxH) {
   const scale = Math.min(boxW / imgW, boxH / imgH);
@@ -88,6 +92,7 @@ export default function AdminProofMaker() {
   // Artwork + proof details
   const [items, setItems] = useState([]);         // {id, src, name, x, y, w, aspect}
   const [selectedId, setSelectedId] = useState(null);
+  const [side, setSide] = useState("front");      // which side of the garment is on screen
   const [details, setDetails] = useState({ customer: "", position: PRINT_POSITIONS[0], size: "", notes: "" });
   const [watermark, setWatermark] = useState(true);
   const [showGuide, setShowGuide] = useState(true);
@@ -158,10 +163,10 @@ export default function AdminProofMaker() {
   };
 
   // url = the file's /api/... link when it came from the order (kept for drafts); place = saved {x,y,w}
-  const addSrc = async (src, name, paIn, small, url, place) => {
+  const addSrc = async (src, name, paIn, small, url, place, opts) => {
     const img = await loadImage(src);
     const aspect = (img.naturalWidth && img.naturalHeight) ? img.naturalWidth / img.naturalHeight : 1;
-    const item = { id: nextId++, src, name, aspect, url: url || "", ...(place || autoPlace(paIn || product?.print_area, aspect, small)) };
+    const item = { id: nextId++, src, name, aspect, url: url || "", side: (place && place.side) || (opts && opts.side) || "front", ...(place || autoPlace(paIn || product?.print_area, aspect, small, opts)) };
     setItems((prev) => [...prev, item]);
     setSelectedId(item.id);
     return img;
@@ -171,7 +176,7 @@ export default function AdminProofMaker() {
       if (!file.type.startsWith("image/")) { toast.error(`${file.name} isn't an image`); continue; }
       if (file.size > 15 * 1024 * 1024) { toast.error(`${file.name} is over 15MB`); continue; }
       try {
-        await addSrc(await readFile(file), file.name);
+        await addSrc(await readFile(file), file.name, null, false, "", null, { side, hood: isHooded(product?.name) });
       } catch {
         toast.error(`Couldn't read ${file.name}`);
       }
@@ -197,7 +202,9 @@ export default function AdminProofMaker() {
       const name = ((o.delivery && o.delivery.name) || "").trim();
       if (draft) {
         keepMsgRef.current = true;
-        setDetails(draft.details || {});
+        setDetails(oldTwoSided(draft)
+          ? { ...(draft.details || {}), position: "Front and back", size: wantedSize(l), notes: proofNotes(l, o.order_notes) }
+          : draft.details || {});
         setMail(draft.mail || { subject: "", message: "" });
         setSendOpts(draft.sendOpts || { sorry: false, betterArt: false });
         setIssues(draft.issues || []);
@@ -205,9 +212,10 @@ export default function AdminProofMaker() {
       } else {
         setDetails({
           customer: name || o.customer_email_resolved || "",
-          position: positionLabel((l.placements || [])[0] || (dm.flow === "designer" ? "front" : ""), dm.logo_position),
+          position: new Set(lineArtFiles(l).images.map((f) => sideOf(f.name))).size > 1 ? "Front and back"
+            : positionLabel((l.placements || [])[0] || (dm.flow === "designer" ? "front" : ""), dm.logo_position),
           size: wantedSize(l),
-          notes: [dm.notes, dm.print_notes, o.order_notes].filter(Boolean).join(" · ").slice(0, 120),
+          notes: proofNotes(l, o.order_notes),
         });
         setMail({ subject: `Your proof - order ${o.ref}`, message: proofMessage({ name: name.split(" ")[0], ref: o.ref }) });
       }
@@ -225,9 +233,12 @@ export default function AdminProofMaker() {
       const pa = (full && full.print_area) || DEFAULT_PRINT_AREA;
       if (draft) {
         for (const it of draft.items || []) {
-          try { await addSrc(await fetchOrderFileDataUrl(it.url), it.name, pa, false, it.url, { x: it.x, y: it.y, w: it.w }); }
+          const s = it.side || sideOf(it.name);
+          const place = oldTwoSided(draft) ? null : { x: it.x, y: it.y, w: it.w, side: s };
+          try { await addSrc(await fetchOrderFileDataUrl(it.url), it.name, pa, isSmallPosition(it.name), it.url, place, { side: s, cm: askedWidthCm(l, it.name), hood: isHooded(full && full.name) }); }
           catch { toast.error(`Couldn't load ${it.name}`); }
         }
+        setSide((draft.items || []).some((it) => (it.side || sideOf(it.name)) === "front") ? "front" : "back");
         return;
       }
       const small = isSmallPosition(`${(l.placements || [])[0] || ""} ${dm.logo_position || ""}`);
@@ -237,11 +248,12 @@ export default function AdminProofMaker() {
       for (const f of images) {
         try {
           const src = await fetchOrderFileDataUrl(f.url);
-          await addSrc(src, f.name, pa, small, f.url);
+          await addSrc(src, f.name, pa, images.length > 1 ? isSmallPosition(f.name) : small, f.url, null, { side: sideOf(f.name), cm: askedWidthCm(l, f.name), hood: isHooded(full && full.name) });
           const r = await checkArtwork(src, { large: !small && isLargePosition(f.key) });
           r.warnings.forEach((w) => found.push({ ...w, file: f.name }));
         } catch { toast.error(`Couldn't load the customer's file (${f.name})`); }
       }
+      if (images.length && images.every((f) => sideOf(f.name) === "back")) setSide("back");
       setIssues(found);
       if (found.length) setSendOpts((x) => ({ ...x, betterArt: found.some((w) => w.code === "tiny" || w.code === "small"), cutOff: found.some((w) => w.code === "cutoff") }));
       if (!images.length && !other.length) toast.message("No artwork on this order line - upload it on the left.");
@@ -285,26 +297,42 @@ export default function AdminProofMaker() {
   const onPointerUp = () => { dragRef.current = null; };
 
   const colourObj = (product?.colors || []).find((c) => c.name === colour);
+  const backSrc = product ? (backViewSrc(product.name, colourObj?.hex) || photoUrl) : "";
+  const hasBack = items.some((it) => it.side === "back");
+  const showSide = (s) => { setSide(s); setSelectedId(null); };
 
   const buildProof = async () => {
+      // One panel per printed side: front, back, or both next to each other
+      const sides = ["front", "back"].filter((sd) => items.some((it) => it.side === sd));
+      const PW = sides.length > 1 ? 1200 : EXPORT_W;
+      const PH = PW / STAGE_ASPECT;
+      const TOTAL_W = PW * sides.length;
       const canvas = document.createElement("canvas");
-      canvas.width = EXPORT_W;
-      canvas.height = EXPORT_H + FOOTER_H;
+      canvas.width = TOTAL_W;
+      canvas.height = PH + FOOTER_H;
       const ctx = canvas.getContext("2d");
-
-      // Stage background + garment photo (object-contain, same as the preview)
       ctx.fillStyle = STAGE_BG;
-      ctx.fillRect(0, 0, EXPORT_W, EXPORT_H);
-      if (photoUrl) {
-        const g = await loadImage(photoUrl);
-        const r = containRect(g.naturalWidth, g.naturalHeight, EXPORT_W, EXPORT_H);
-        ctx.drawImage(g, r.x, r.y, r.w, r.h);
-      }
+      ctx.fillRect(0, 0, TOTAL_W, PH);
 
-      // Artwork
-      for (const it of items) {
-        const img = await loadImage(it.src);
-        ctx.drawImage(img, (it.x / 100) * EXPORT_W, (it.y / 100) * EXPORT_H, (it.w / 100) * EXPORT_W, (itemH(it) / 100) * EXPORT_H);
+      for (let n = 0; n < sides.length; n++) {
+        const ox = n * PW;
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(ox, 0, PW, PH);
+        ctx.clip();
+        // Garment (object-contain, same as the preview)
+        const gSrc = sides[n] === "back" ? backSrc : photoUrl;
+        if (gSrc) {
+          const g = await loadImage(gSrc);
+          const r = containRect(g.naturalWidth, g.naturalHeight, PW, PH);
+          ctx.drawImage(g, ox + r.x, r.y, r.w, r.h);
+        }
+        // Artwork
+        for (const it of items.filter((x) => x.side === sides[n])) {
+          const img = await loadImage(it.src);
+          ctx.drawImage(img, ox + (it.x / 100) * PW, (it.y / 100) * PH, (it.w / 100) * PW, (itemH(it) / 100) * PH);
+        }
+        ctx.restore();
       }
 
       const logo = await loadImage("/logo.png").catch(() => null);
@@ -314,15 +342,15 @@ export default function AdminProofMaker() {
         const mark = makeWatermarkMark(logo);
         ctx.save();
         ctx.beginPath();
-        ctx.rect(0, 0, EXPORT_W, EXPORT_H);
+        ctx.rect(0, 0, TOTAL_W, PH);
         ctx.clip();
         ctx.globalAlpha = WATERMARK_OPACITY;
-        ctx.translate(EXPORT_W / 2, EXPORT_H / 2);
+        ctx.translate(TOTAL_W / 2, PH / 2);
         ctx.rotate(-Math.PI / 6);
-        const lw = EXPORT_W * 0.28;
+        const lw = PW * 0.28;
         const lh = lw * (mark.height / mark.width);
         const stepX = lw * 1.5, stepY = lh * 3;
-        const span = Math.hypot(EXPORT_W, EXPORT_H);
+        const span = Math.hypot(TOTAL_W, PH);
         let row = 0;
         for (let y = -span; y < span; y += stepY, row++) {
           for (let x = -span + (row % 2) * (stepX / 2); x < span; x += stepX) ctx.drawImage(mark, x, y, lw, lh);
@@ -330,12 +358,18 @@ export default function AdminProofMaker() {
         ctx.restore();
       }
 
+      if (hasBack) {
+        ctx.font = "800 34px Nunito, Arial, sans-serif";
+        ctx.fillStyle = "#1a1a1a";
+        sides.forEach((sd, n) => ctx.fillText(sd === "back" ? "BACK" : "FRONT", n * PW + 40, 60));
+      }
+
       // Footer info strip
-      const fy = EXPORT_H;
+      const fy = PH;
       ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, fy, EXPORT_W, FOOTER_H);
+      ctx.fillRect(0, fy, TOTAL_W, FOOTER_H);
       ctx.fillStyle = "#7bc67e";
-      ctx.fillRect(0, fy, EXPORT_W, 8);
+      ctx.fillRect(0, fy, TOTAL_W, 8);
       if (logo) {
         const lh = 110, lw = lh * (logo.naturalWidth / logo.naturalHeight);
         ctx.drawImage(logo, 60, fy + 60, Math.min(lw, 420), lh * Math.min(1, 420 / lw));
@@ -354,7 +388,7 @@ export default function AdminProofMaker() {
         ["Print", [details.position, details.size].filter(Boolean).join(" - ")],
         details.notes && ["Notes", details.notes],
       ].filter(Boolean);
-      const colX = 620, maxW = EXPORT_W - colX - 60;
+      const colX = 620, maxW = TOTAL_W - colX - 60;
       let ly = fy + 78;
       for (const [label, value] of lines.slice(0, 5)) {
         ctx.font = "800 26px Nunito, Arial, sans-serif";
@@ -369,7 +403,7 @@ export default function AdminProofMaker() {
       }
       ctx.font = "400 20px Nunito, Arial, sans-serif";
       ctx.fillStyle = "#6b7280";
-      ctx.fillText("Colours and placement are a guide - please check and approve before we print.", colX, fy + 272);
+      ctx.fillText(`Colours and placement are a guide${hasBack && backSrc.startsWith("data:") ? " (back shown as a drawing)" : ""} - please check and approve before we print.`, colX, fy + 272);
 
       const blob = await new Promise((res) => canvas.toBlob(res, "image/png"));
       if (!blob) throw new Error("export failed");
@@ -430,7 +464,7 @@ export default function AdminProofMaker() {
           url = up.url;
           updateItem(it.id, { url });
         }
-        saved.push({ url, name: it.name, x: it.x, y: it.y, w: it.w });
+        saved.push({ url, name: it.name, side: it.side, x: it.x, y: it.y, w: it.w });
       }
       await adminSaveProofDraft(order.session_id, lineNo, { product_id: product.id, colour, items: saved, details, mail, sendOpts, issues, watermark });
       if (!quiet) toast.success("Draft saved - it's in Admin > Orders > Proofs to check");
@@ -472,6 +506,12 @@ export default function AdminProofMaker() {
         {order && (
           <div className="mt-4 bg-[#f0fdf4] border-2 border-[#dcfce7] rounded-2xl p-4 text-sm" data-testid="proof-order-banner">
             Proof for order <strong>{order.ref}</strong> - {order.customer_email_resolved || "no email"}. The garment, colour and their artwork are loaded: check the size and position, then send it at the bottom left.
+            {(() => {
+              const l = orderLines(order)[lineNo] || orderLines(order)[0];
+              const dm = l.design_meta || {};
+              const n = [dm.notes, dm.print_notes, order.order_notes].filter(Boolean).join(" · ");
+              return n ? <div className="mt-2" data-testid="proof-customer-notes"><strong>What the customer asked for:</strong> {n}</div> : null;
+            })()}
             {(order.proofs || []).length > 0 && <div className="mt-1 text-[#4b5563]">Proofs already sent: {order.proofs.map((p) => `${new Date(p.at).toLocaleDateString("en-GB")} (${p.status === "approved" ? "approved" : p.status === "changes" ? "changes asked" : "waiting"})`).join(", ")}</div>}
           </div>
         )}
@@ -550,9 +590,13 @@ export default function AdminProofMaker() {
                 {items.length > 0 && (
                   <div className="mt-3 space-y-2">
                     {items.map((it) => (
-                      <div key={it.id} onClick={() => setSelectedId(it.id)} className={`flex items-center gap-2 rounded-xl p-2 border-2 cursor-pointer ${it.id === selectedId ? "border-[#7bc67e] bg-[#f0fdf4]" : "border-[#f3f4f6]"}`}>
+                      <div key={it.id} onClick={() => { setSide(it.side); setSelectedId(it.id); }} className={`flex items-center gap-2 rounded-xl p-2 border-2 cursor-pointer ${it.id === selectedId ? "border-[#7bc67e] bg-[#f0fdf4]" : "border-[#f3f4f6]"}`}>
                         <img src={it.src} alt="" className="w-8 h-8 object-contain bg-white rounded flex-shrink-0" />
                         <span className="text-xs font-bold truncate flex-1">{it.name}</span>
+                        <select value={it.side} onClick={(e) => e.stopPropagation()} onChange={(e) => { updateItem(it.id, { side: e.target.value }); setSide(e.target.value); }} className="text-xs border border-[#e5e7eb] rounded-lg px-1 py-1 bg-white" title="Which side it's printed on" data-testid={`proof-side-${it.id}`}>
+                          <option value="front">Front</option>
+                          <option value="back">Back</option>
+                        </select>
                         <button onClick={(e) => { e.stopPropagation(); removeItem(it.id); }} className="text-rose-500 p-1" title="Remove"><Trash2 size={14} /></button>
                       </div>
                     ))}
@@ -620,6 +664,15 @@ export default function AdminProofMaker() {
 
           {/* ---- Stage / preview ---- */}
           <div className="min-w-0">
+            {product && (
+              <div className="flex justify-center gap-2 mb-3" data-testid="proof-sides">
+                {["front", "back"].map((s) => (
+                  <button key={s} onClick={() => showSide(s)} className={`font-extrabold rounded-full px-5 py-2 text-sm border-2 ${side === s ? "bg-[#1a1a1a] text-white border-[#1a1a1a]" : "bg-white border-[#e5e7eb]"}`} data-testid={`proof-view-${s}`}>
+                    {s === "front" ? "Front" : "Back"} ({items.filter((it) => it.side === s).length})
+                  </button>
+                ))}
+              </div>
+            )}
             <div
               ref={stageRef}
               onPointerDown={() => setSelectedId(null)}
@@ -630,14 +683,14 @@ export default function AdminProofMaker() {
               {!product && (
                 <div className="absolute inset-0 grid place-items-center text-center p-8 text-sm text-[#4b5563]">Search for a product on the left to start.</div>
               )}
-              {product && photoUrl && <img src={photoUrl} alt="" className="absolute inset-0 w-full h-full object-contain pointer-events-none" draggable={false} />}
+              {product && (side === "back" ? backSrc : photoUrl) && <img src={side === "back" ? backSrc : photoUrl} alt="" className="absolute inset-0 w-full h-full object-contain pointer-events-none" draggable={false} />}
               {product && photoLoading && <div className="absolute inset-0 grid place-items-center"><Loader2 className="animate-spin text-[#7bc67e]" /></div>}
 
               {product && showGuide && pa && (
                 <div className="absolute border-2 border-dashed border-[#7bc67e]/70 rounded pointer-events-none" style={{ left: `${pa.x}%`, top: `${pa.y}%`, width: `${pa.w}%`, height: `${pa.h}%` }} />
               )}
 
-              {items.map((it) => (
+              {items.filter((it) => it.side === side).map((it) => (
                 <div
                   key={it.id}
                   onPointerDown={(e) => onPointerDown(e, it, "move")}
@@ -677,7 +730,7 @@ export default function AdminProofMaker() {
                 </div>
               )}
             </div>
-            {product && <p className="text-center text-[11px] text-[#4b5563] mt-2">The downloaded proof also includes a strip along the bottom with your logo and the proof details.</p>}
+            {product && <p className="text-center text-[11px] text-[#4b5563] mt-2">The downloaded proof also includes a strip along the bottom with your logo and the proof details.{hasBack ? " Front and back are shown next to each other." : ""}{side === "back" ? " The back is a drawing, as suppliers only send front photos." : ""}</p>}
           </div>
         </div>
       </div>

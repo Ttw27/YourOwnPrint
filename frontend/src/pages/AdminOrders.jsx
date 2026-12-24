@@ -5,7 +5,7 @@ import {
   adminDownloadShippingCsv, adminGetInvoiceSettings, adminSaveInvoiceSettings,
   fetchProofProduct, fetchOrderFileDataUrl, adminSaveProofDraft,
 } from "../lib/api";
-import { positionLabel, proofMessage, orderLines, lineArtFiles, autoPlace, isSmallPosition, customerFirstName, wantedSize, DEFAULT_PRINT_AREA } from "../lib/proofs";
+import { positionLabel, proofMessage, orderLines, lineArtFiles, autoPlace, isSmallPosition, customerFirstName, wantedSize, sideOf, askedWidthCm, isHooded, proofNotes, DEFAULT_PRINT_AREA } from "../lib/proofs";
 import { checkArtwork, isLargePosition } from "../lib/artQuality";
 import { toast } from "sonner";
 
@@ -87,15 +87,16 @@ export default function AdminOrders() {
               const r = await checkArtwork(src, { large: !small && isLargePosition(f.key) });
               r.warnings.forEach((w) => issues.push({ ...w, file: f.name }));
               const aspect = r.width && r.height ? r.width / r.height : 1;
-              items.push({ url: f.url, name: f.name, ...autoPlace(prod.print_area || DEFAULT_PRINT_AREA, aspect, small) });
+              const side = sideOf(f.name);
+              items.push({ url: f.url, name: f.name, side, ...autoPlace(prod.print_area || DEFAULT_PRINT_AREA, aspect, images.length > 1 ? isSmallPosition(f.name) : small, { side, cm: askedWidthCm(l, f.name), hood: isHooded(prod.name) }) });
             }
             const match = (prod.colors || []).find((c) => c.name.toLowerCase() === String(l.color || "").toLowerCase());
             const sendOpts = { sorry: draftSorry, betterArt: issues.some((w) => w.code === "tiny" || w.code === "small"), cutOff: issues.some((w) => w.code === "cutoff") };
             const name = ((o.delivery && o.delivery.name) || "").trim();
             const draft = {
               product_id: l.product_id, colour: match ? match.name : (l.color || ""), items, issues, sendOpts, watermark: true,
-              details: { customer: name || custEmail(o), position: positionLabel((l.placements || [])[0] || (dm.flow === "designer" ? "front" : ""), dm.logo_position),
-                size: wantedSize(l), notes: [dm.notes, dm.print_notes, o.order_notes].filter(Boolean).join(" · ").slice(0, 120) },
+              details: { customer: name || custEmail(o), position: new Set(items.map((x) => x.side)).size > 1 ? "Front and back" : positionLabel((l.placements || [])[0] || (dm.flow === "designer" ? "front" : ""), dm.logo_position),
+                size: wantedSize(l), notes: proofNotes(l, o.order_notes) },
               mail: { subject: `Your proof - order ${refOf(o)}`, message: proofMessage({ name: customerFirstName(o), ref: refOf(o), ...sendOpts }) },
             };
             await adminSaveProofDraft(o.session_id, li, draft);

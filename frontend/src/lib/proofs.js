@@ -40,23 +40,81 @@ export function lineArtFiles(line) {
   };
 }
 
-/** Where an image starts: centred in the print area (small positions: smaller, at the chest). */
-export function autoPlace(pa, aspect, small) {
+/** Which side of the garment a print goes on, from its position name ("back print", "full-front"...). */
+export function sideOf(text) {
+  return /back|neck/i.test(String(text || "")) ? "back" : "front";
+}
+
+/** Width in cm the customer asked for at a position (key/name like "back-print"), or 0. */
+export function askedWidthCm(line, name) {
+  const norm = (t) => String(t || "").toLowerCase().replace(/[^a-z]+/g, " ").trim();
+  const parts = String(((line && line.design_meta) || {}).print_sizes || "").split(" | ").filter(Boolean);
+  const hit = parts.find((x) => x.includes(":") && norm(x.split(":")[0]) === norm(name)) || (parts.length === 1 && !parts[0].includes(":") ? parts[0] : "");
+  const m = hit.match(/([\d.]+)\s*cm wide/i);
+  return m ? Number(m[1]) : 0;
+}
+
+/**
+ * Where an image starts: centred in the print area (small positions: smaller, at
+ * the chest). `cm` = width the customer asked for: an adult garment's body is about
+ * 53cm across and about 53% of the stage, so 1cm is about 1%.
+ */
+export function autoPlace(pa, aspect, small, { side = "front", cm = 0, hood = false } = {}) {
   const area = pa || DEFAULT_PRINT_AREA;
-  const w = area.w * (small ? 0.3 : 0.5);
+  const w = cm ? Math.max(3, Math.min(60, cm)) : area.w * (small ? 0.3 : 0.5);
   const h = (w * STAGE_ASPECT) / aspect;
+  if (side === "back") return { w, x: 50 - w / 2, y: hood ? 31 : area.y + 2 };
   if (small) return { w, x: area.x + area.w * 0.55, y: area.y + area.h * 0.08 };
-  return { w, x: area.x + (area.w - w) / 2, y: area.y + Math.max(0, (area.h - h) / 3) };
+  return { w, x: area.x + (area.w - w) / 2, y: area.y + Math.max(0, Math.min((area.h - h) / 3, area.h * 0.2)) };
+}
+
+export const isHooded = (name) => /hood/i.test(String(name || ""));
+
+/**
+ * Suppliers only send front photos, so the back view is a plain drawing in the
+ * garment's colour, lined up with the front photo. Returns an SVG data URL, or ""
+ * for things that aren't tops (caps, bags...), which keep their photo.
+ */
+export function backViewSrc(name, hex) {
+  const n = String(name || "");
+  if (/\b(cap|beanie|hat|bag|tote|holdall|backpack|gymsac|apron|jogger|trouser|short|shorts|legging|sock|mug|snood|scarf|towel)s?\b/i.test(n) && !/short.?sleeve/i.test(n)) return "";
+  const hood = isHooded(n);
+  const long = hood || /sweat|jumper|fleece|jacket|softshell|long.?sleeve|zip|quarter|coat/i.test(n);
+  const m = /^#?([0-9a-f]{6})$/i.exec(hex || "");
+  let rgb = m ? [0, 2, 4].map((i) => parseInt(m[1].slice(i, i + 2), 16)) : [229, 231, 235];
+  const lum = 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2];
+  if (lum < 30) rgb = rgb.map((v) => Math.max(v, 32));   // pure black would hide every seam
+  const mix = (t, k) => `rgb(${rgb.map((v) => Math.round(v + (t - v) * k)).join(",")})`;
+  const body = mix(0, 0);
+  const line = lum < 90 ? mix(255, 0.28) : mix(0, 0.28);
+  const shade = lum < 90 ? mix(255, 0.06) : mix(0, 0.07);
+  const st = `stroke="${line}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"`;
+  const sleeves = long
+    ? `<path d="M128 78 C92 88 68 104 58 142 C42 210 32 320 28 440 L30 470 L78 470 L80 440 C84 360 92 270 98 190Z" fill="${body}" ${st}/><path d="M272 78 C308 88 332 104 342 142 C358 210 368 320 372 440 L370 470 L322 470 L320 440 C316 360 308 270 302 190Z" fill="${body}" ${st}/><path d="M28 440 L80 440 M320 440 L372 440" fill="none" ${st}/>`
+    : `<path d="M128 78 C96 88 76 102 62 130 L28 204 L80 230 L100 190Z" fill="${body}" ${st}/><path d="M272 78 C304 88 324 102 338 130 L372 204 L320 230 L300 190Z" fill="${body}" ${st}/>`;
+  const hem = long ? `<path d="M96 446 L304 446" fill="none" ${st}/>` : `<path d="M96 462 L304 462" fill="none" ${st}/>`;
+  const top = hood
+    ? `<path d="M126 80 C122 48 158 26 200 26 C242 26 278 48 274 80 C268 116 234 138 200 138 C166 138 132 116 126 80Z" fill="${shade}" ${st}/><path d="M200 26 L200 138" fill="none" ${st}/>`
+    : `<path d="M160 66 C176 78 224 78 240 66 C226 60 174 60 160 66Z" fill="${shade}" ${st}/>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="2000" viewBox="0 0 400 500">${sleeves}<path d="M160 66 C150 72 138 76 128 78 C108 110 98 150 98 190 L94 474 L306 474 L302 190 C302 150 292 110 272 78 C262 76 250 72 240 66 C224 76 176 76 160 66Z" fill="${body}" ${st}/>${hem}${top}</svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+/** The customer's notes for the proof itself: long instructions are left off (they show on the page instead). */
+export function proofNotes(line, orderNotes) {
+  const dm = (line && line.design_meta) || {};
+  const t = [dm.notes, dm.print_notes, orderNotes].filter(Boolean).join(" · ");
+  return t.length > 120 ? "" : t;
 }
 
 export function customerFirstName(o) {
   return (((o.delivery && o.delivery.name) || "").trim().split(" ")[0]) || "";
 }
 
-/** The size the customer asked for, for the proof's "Print" line. */
+/** The size(s) the customer asked for, for the proof's "Print" line. */
 export function wantedSize(line) {
-  const t = String(((line && line.design_meta) || {}).print_sizes || "");
-  return t.split(" | ").map((x) => x.replace(/^[^:]*:\s*/, "")).filter(Boolean)[0] || "";
+  const parts = String(((line && line.design_meta) || {}).print_sizes || "").split(" | ").filter(Boolean);
+  return parts.length > 1 ? parts.join(", ") : (parts[0] || "").replace(/^[^:]*:\s*/, "");
 }
 
 // Ready-written emails; name and ref are filled in.
